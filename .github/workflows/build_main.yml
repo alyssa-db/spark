@@ -58,4 +58,5 @@ jobs:
           "ui": "true",
           "rust-sdk": "true",
           "transpile": "true"
-        }' || '' }}
+        }' || '{"build": "true", "build-core-utils": "false"}' }}
+      build_timeout_minutes: 240
