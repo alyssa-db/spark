@@ -87,6 +87,70 @@ object PythonSQLMetrics {
       "pythonNumTimingReports" -> "number of Python tasks with detailed timing",
       "pythonNumTimedBatches" -> "number of Python batches with detailed timing")
   }
+
+  // Real-time-mode batching observability. Declared only on the RTM Python scan (see
+  // [[UserDefinedPythonDataSource.createPythonRealTimeMetrics]]); kept out of the shared maps above
+  // so they never surface as always-zero rows on the batch / MBM Python operators. Averages
+  // (rows per batch, bytes per batch, batches per response) are derived from these additive
+  // building blocks by the consumer; no average is stored as a metric.
+  // Counts measured at the JVM batch-load seam (rows/count) and in completePoll (responses). The
+  // byte total is the existing `pythonDataReceived` (no duplicate total; see byte peak below).
+  // For an RTM scan `pythonDataReceived` counts only record-batch IPC message bytes (the same
+  // accounting documented on the byte-peak below); its shared label is unchanged for non-RTM scans.
+  // Derived ratios (batches/response, bytes/batch, rows/batch) are exact only at a
+  // completed-response boundary (task end or a between-responses snapshot); mid-response the counts
+  // lead the response count, so a ratio computed then is not exact.
+  val pythonRealTimeBatchSumMetricsDesc: Map[String, String] = {
+    Map(
+      "pythonRtmBatchesReceived" -> "number of Arrow batches received from the real-time source",
+      "pythonRtmBatchRowsReceived" -> "total rows across received real-time Arrow batches",
+      "pythonRtmResponsesCompleted" ->
+        "number of completed executor responses from the real-time source, including empty ones")
+  }
+
+  // Per-task running peaks. In the status store and UI these aggregate across partitions as a
+  // maximum, not a sum: they use dedicated max CustomMetric classes (see PythonCustomMaxMetric /
+  // PythonCustomSizeMaxMetric), whose aggregateTaskMetrics takes the max, and max-merging task
+  // metrics (PythonCustomMaxTaskMetric). Note: the RAW driver SQLMetric value of each peak is still
+  // a cross-task SUM (SQLMetric.merge adds, like every DSv2 custom metric); only
+  // aggregateTaskMetrics applies the max. Readers of raw values (e.g. executedPlan.metrics, Spark
+  // Connect plan metrics) therefore see the cross-task sum, while the status store / UI show the
+  // max.
+  val pythonRealTimeBatchRowsMaxMetricsDesc: Map[String, String] = {
+    Map(
+      "pythonRtmBatchRowsMax" -> "rows in the largest received real-time Arrow batch")
+  }
+
+  val pythonRealTimeBatchBytesMaxMetricsDesc: Map[String, String] = {
+    Map(
+      // Record-batch IPC message bytes only (continuation marker, length prefix, flatbuffer
+      // metadata, padded body); excludes the per-response schema message, end-of-stream marker and
+      // RTM chunk / permission / offset / metrics framing.
+      "pythonRtmBatchBytesMax" ->
+        "record-batch IPC message bytes of the largest received real-time batch")
+  }
+
+  // RTM-only per-phase timing candidates (feasibility prototype). Declared on the RTM scan via
+  // [[UserDefinedPythonDataSource.createPythonRealTimeMetrics]] ONLY when the detailed-timing flag
+  // (spark.sql.streaming.pythonSource.realTimeMode.detailedTimingEnabled) is on; with the flag off
+  // they are not declared at all. Kept out of shared maps so they never surface as always-zero rows
+  // on non-RTM Python operators. Python reports each as cumulative milliseconds per task; they sum
+  // across tasks like other timers.
+  // pythonRtmArrowOutputTime reuses the shared serializer collector key `pythonDataWriteTime`,
+  // mapped at the JVM seam. The
+  // phases are not an exact partition of pythonProcessingTime and must not be added together.
+  val pythonRealTimePhaseTimingMetricsDesc: Map[String, String] = {
+    Map(
+      "pythonRtmSourceReadTime" -> "time reading records from the real-time connector",
+      "pythonRtmArrowPreparationTime" ->
+        "time converting tuples to Arrow for the real-time source",
+      "pythonRtmArrowOutputTime" ->
+        ("Arrow serialization / write / flush time for the real-time source " +
+          "(includes socket backpressure when the JVM reads the response slowly)"),
+      "pythonRtmPollPermissionWaitTime" ->
+        ("time waiting for the JVM next-poll grant " +
+          "(includes time the JVM spends consuming the previous response downstream)"))
+  }
 }
 
 /** Shared detailed timing schema for Python execution operators. */

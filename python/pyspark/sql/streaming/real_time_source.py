@@ -63,6 +63,7 @@ class _RealTimePartitionReader:
         self,
         timeout_ms: int,
         authorize_next_poll: Callable[[], int],
+        time_source_read: bool,
     ) -> Iterator[Tuple]:
         deadline = time.monotonic() + min(
             max(timeout_ms / 1000.0, 0.0),
@@ -70,27 +71,73 @@ class _RealTimePartitionReader:
         )
 
         def records() -> Iterator[Tuple]:
+            # O1 source-read timing (only when time_source_read): a local perf clock and local total
+            # around self.poll() and each connector next(). authorize_next_poll (the permission
+            # handshake) runs OUTSIDE these timed spans, so it is excluded by placement. Published
+            # once per response in the finally. When time_source_read is False (detailed timing off)
+            # NO perf_counter_ns is called on this path -- the timing is skipped entirely, matching
+            # the counter-only baseline. The GeneratorExit-only connector cleanup is UNCONDITIONAL
+            # in both modes (N5): only a consumer close closes the connector iterator (then
+            # re-raised); a drain and a connector error are left to the connector's own frame.
+            timed = time_source_read
+            clock = time.perf_counter_ns
+            pulled_ns = 0
             latest_offset = None
             first_poll = True
-            while True:
-                now = time.monotonic()
-                if not first_poll and now >= deadline:
-                    break
-                remaining_ms = max(0.0, deadline - now) * 1000.0
-                if not first_poll:
-                    authorized_ms = authorize_next_poll()
-                    if authorized_ms <= 0:
+            try:
+                while True:
+                    now = time.monotonic()
+                    if not first_poll and now >= deadline:
                         break
-                    remaining_ms = min(
-                        authorized_ms, max(0.0, deadline - time.monotonic()) * 1000.0
-                    )
-                first_poll = False
-                poll_records, offset = self.poll(remaining_ms)
-                yield from poll_records
-                latest_offset = offset
-            self.offset = latest_offset
+                    remaining_ms = max(0.0, deadline - now) * 1000.0
+                    if not first_poll:
+                        authorized_ms = authorize_next_poll()
+                        if authorized_ms <= 0:
+                            break
+                        remaining_ms = min(
+                            authorized_ms, max(0.0, deadline - time.monotonic()) * 1000.0
+                        )
+                    first_poll = False
+                    if timed:
+                        start_ns = clock()
+                        poll_records, offset = self.poll(remaining_ms)
+                        iterator = iter(poll_records)
+                        pulled_ns += clock() - start_ns
+                    else:
+                        poll_records, offset = self.poll(remaining_ms)
+                        iterator = iter(poll_records)
+                    try:
+                        if timed:
+                            while True:
+                                start_ns = clock()
+                                try:
+                                    record = next(iterator)
+                                except StopIteration:
+                                    pulled_ns += clock() - start_ns
+                                    break
+                                pulled_ns += clock() - start_ns
+                                yield record
+                        else:
+                            for record in iterator:
+                                yield record
+                    except GeneratorExit:
+                        close = getattr(iterator, "close", None)
+                        if close is not None:
+                            close()
+                        raise
+                    latest_offset = offset
+                self.offset = latest_offset
+            finally:
+                if timed:
+                    self._source_read_ns = getattr(self, "_source_read_ns", 0) + pulled_ns
 
         return records()
+
+    def take_source_read_ns(self) -> int:
+        """Return and clear the source-read nanoseconds accumulated since the last call."""
+        value = getattr(self, "_source_read_ns", 0)
+        self._source_read_ns = 0
+        return value
 
     def close(self) -> None:
         self.reader.close()

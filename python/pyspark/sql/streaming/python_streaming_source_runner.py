@@ -20,6 +20,7 @@ import io
 import json
 import os
 import sys
+import time
 from itertools import chain, groupby
 from typing import IO, TYPE_CHECKING, Iterator, Optional, Sequence, Tuple, Union
 
@@ -65,6 +66,7 @@ from pyspark.sql.types import (
 from pyspark.sql.worker.plan_data_source_read import records_to_arrow_batches
 from pyspark.taskcontext import TaskContext
 from pyspark.util import handle_worker_exception
+from pyspark.worker_metrics import WorkerMetrics, report_metrics
 from pyspark.worker_util import (
     check_python_version,
     get_sock_file_to_executor,
@@ -79,6 +81,8 @@ from pyspark.worker_util import (
 
 if TYPE_CHECKING:
     from typing_extensions import Buffer
+
+    from pyspark.worker_metrics import _WorkerTimer
 
 _WORKER_ROLE = os.environ.get("SPARK_PYTHON_STREAMING_SOURCE_ROLE", "driver")
 
@@ -251,6 +255,16 @@ def report_latest_offset_func(reader: DataSourceStreamReader, outfile: IO) -> No
 
 
 class _RealTimeArrowOutput(io.RawIOBase):
+    """A non-owning view that frames Arrow bytes onto the shared worker ``outfile``.
+
+    The worker loop -- not this wrapper -- owns ``outfile``: it writes the response footer and the
+    per-response metrics report after this view is finalized, then flushes the whole response once
+    (``main``'s per-command ``outfile.flush()``; the exception handler on failure). So closing or
+    garbage-collecting this view must NOT flush or close ``outfile``; otherwise the base
+    ``RawIOBase.close()`` would call ``flush()`` and split one response into an extra socket send
+    ahead of the footer and report.
+    """
+
     def __init__(self, output: IO) -> None:
         self.output = output
 
@@ -267,6 +281,11 @@ class _RealTimeArrowOutput(io.RawIOBase):
             write_with_length(view, self.output)
         return len(view)
 
+    def close(self) -> None:
+        # Intentionally does not flush or close the shared ``output``: the worker loop owns it and
+        # flushes each complete response (footer and report included) exactly once.
+        pass
+
 
 def poll_func(
     partition_reader: _RealTimePartitionReader,
@@ -275,13 +294,50 @@ def poll_func(
     max_arrow_batch_size: int,
     infile: IO,
     outfile: IO,
+    detailed_timing_enabled: bool,
+    source_read_timer: Optional["_WorkerTimer"] = None,
+    arrow_prep_timer: Optional["_WorkerTimer"] = None,
+    permission_wait_timer: Optional["_WorkerTimer"] = None,
 ) -> None:
+    # The four RTM phase timers are collected ONLY when detailed_timing_enabled is True. When False
+    # (the production default) this poll collects NONE of them: no handles, no perf-clock reads on
+    # any path (grant, source-read or conversion), the serializer's detailed timing is off, no
+    # warm-up, and no phase publish -- everything else (counters, bytes, offsets, broad timers,
+    # socket sends) is exactly as without the flag.
+    # When enabled: O1/O3/O4 local accumulators published once per response. source-read is timed
+    # inside pollBatch.records() (taken via take_source_read_ns); arrow-prep is fed from the RTM
+    # converter path; the 4th phase pythonRtmArrowOutputTime has no Python handle (the serializer
+    # records it under the shared pythonDataWriteTime key, JVM-mapped). O5: main() creates the three
+    # handles once per task at init and passes them here. detailed_timing_enabled is required (no
+    # default) so every caller -- production and tests -- chooses the mode explicitly; a direct
+    # caller that enables timing may still omit the handles, which are created here on that path.
+    if detailed_timing_enabled:
+        worker_metrics = WorkerMetrics()
+        if source_read_timer is None:
+            source_read_timer = worker_metrics.measure("pythonRtmSourceReadTime")
+        if arrow_prep_timer is None:
+            arrow_prep_timer = worker_metrics.measure("pythonRtmArrowPreparationTime")
+        if permission_wait_timer is None:
+            permission_wait_timer = worker_metrics.measure("pythonRtmPollPermissionWaitTime")
+    clock = time.perf_counter_ns
+    permission_wait_ns = [0]
+
     def authorize_next_poll() -> int:
+        # Time only the blocking grant read for pythonRtmPollPermissionWaitTime (enabled only); the
+        # request write and flush are deliberately outside the timed span. The whole handshake runs
+        # outside the source-read spans in records(), so it is excluded from source-read.
         write_int(REQUEST_POLL_PERMISSION, outfile)
         outfile.flush()
-        return read_long(infile)
+        if not detailed_timing_enabled:
+            return read_long(infile)
+        read_start_ns = clock()
+        granted = read_long(infile)
+        permission_wait_ns[0] += clock() - read_start_ns
+        return granted
 
-    records = partition_reader.pollBatch(read_long(infile), authorize_next_poll)
+    records = partition_reader.pollBatch(
+        read_long(infile), authorize_next_poll, time_source_read=detailed_timing_enabled
+    )
     write_int(POLL_RESULT, outfile)
     arrow_output = _RealTimeArrowOutput(outfile)
     records: Union[Iterator[Tuple], Iterator[pa.RecordBatch]]
@@ -292,6 +348,12 @@ def poll_func(
         def empty_batch(count: int) -> pa.RecordBatch:
             return pa.RecordBatch.from_arrays([pa.nulls(count)], names=["__rtm_row"]).select([])
 
+        # P2-3 limitation (pinned by the zerocol case of the phase-boundary injection matrix test):
+        # a zero-column schema yields empty () rows coalesced into row-count-only Arrow batches
+        # HERE, built directly with pa.nulls. They never pass through the timed tuple->Arrow
+        # converter, so pythonRtmArrowPreparationTime stays 0 for a zero-column source. It is
+        # deliberate: there is no per-value conversion work to attribute (only a row count), and
+        # timing the pa.nulls construction would bill framing overhead as "conversion".
         def normalize_empty_rows() -> Iterator[Union[Tuple, pa.RecordBatch]]:
             pending = 0
             for record in original_records:
@@ -312,7 +374,9 @@ def poll_func(
     batches = (
         batch
         for _, run in groupby(records, lambda record: isinstance(record, pa.RecordBatch))
-        for batch in records_to_arrow_batches(run, max_arrow_batch_size, schema, data_source)
+        for batch in records_to_arrow_batches(
+            run, max_arrow_batch_size, schema, data_source, arrow_prep_timer=arrow_prep_timer
+        )
     )
     first_batch = next(batches, None)
     if first_batch is None:
@@ -320,9 +384,17 @@ def poll_func(
     else:
         write_int(NON_EMPTY_PYARROW_RECORD_BATCHES, arrow_output)
         write_int(SpecialLengths.START_ARROW_STREAM, arrow_output)
-        ArrowStreamSerializer(flush_per_batch=True).dump_stream(
-            chain([first_batch], batches), arrow_output
-        )
+        # Phase timer: when enabled, the serializer records its combined Arrow-serialization +
+        # stream write/flush time under the shared collector key `pythonDataWriteTime` (the JVM maps
+        # it to pythonRtmArrowOutputTime). When disabled the serializer does no timing at all.
+        ArrowStreamSerializer(
+            flush_per_batch=True, detailed_timing_enabled=detailed_timing_enabled
+        ).dump_stream(chain([first_batch], batches), arrow_output)
+    # Publish phase totals once per response (the Arrow stream drained all connector pulls),
+    # when collecting. O5: reuse the per-task handles created at partition init -- no new handles.
+    if detailed_timing_enabled:
+        source_read_timer.add_duration_ns(partition_reader.take_source_read_ns())
+        permission_wait_timer.add_duration_ns(permission_wait_ns[0])
     position = json.dumps(partition_reader.offset, allow_nan=False).encode("utf-8")
     write_int(POLL_DATA_END, outfile)
     write_int(0, outfile)
@@ -369,6 +441,10 @@ def _merge_real_time_offsets(
 
 
 def main(infile: IO, outfile: IO) -> None:
+    metrics = WorkerMetrics()
+    if _WORKER_ROLE == "executor":
+        metrics.reset()
+        metrics.set_current_timestamp("bootTimestampMs")
     try:
         if _WORKER_ROLE not in ("driver", "executor"):
             raise PySparkValueError(
@@ -426,6 +502,10 @@ def main(infile: IO, outfile: IO) -> None:
         )
 
         batch_delay_ns = read_long(infile) if is_real_time_executor else 10_000_000
+        # One int right after batch_delay_ns, written by the executor runner only (not the
+        # driver/planner path). 1 enables the four RTM phase timers; 0 (the default) disables them,
+        # and the worker then collects none of them -- no handles, no clock reads, no warm-up.
+        detailed_timing_enabled = read_int(infile) != 0 if is_real_time_executor else False
 
         # Instantiate data source reader.
         real_time_prepared = False
@@ -433,6 +513,11 @@ def main(infile: IO, outfile: IO) -> None:
         planned_start: bytes = b"{}"
         planned_partition_count = 0
         partition_reader: Optional[_RealTimePartitionReader] = None
+        # O5: the three Python-side RTM phase-timer handles, created once at partition init and
+        # reused across every poll (the 4th phase, output, has no Python handle -- see poll_func).
+        source_read_timer: Optional["_WorkerTimer"] = None
+        arrow_prep_timer: Optional["_WorkerTimer"] = None
+        permission_wait_timer: Optional["_WorkerTimer"] = None
         try:
             reader = _streamReader(data_source, schema)
             # Initialization succeed.
@@ -533,19 +618,56 @@ def main(infile: IO, outfile: IO) -> None:
                         partition_reader = _RealTimePartitionReader(
                             reader, partition, batch_delay_ns
                         )
+                        # The four RTM phase timers are collected ONLY when detailed timing is
+                        # enabled (default off). When enabled: O5 creates the three Python handles
+                        # ONCE here (measure() registers each key at 0 so every report carries it)
+                        # and N2 also registers the serializer's shared pythonDataWriteTime key, so
+                        # the JVM reads all four with the strict report(key) contract. When disabled
+                        # the handles stay None and none of the four keys is registered, so the
+                        # worker emits no phase key in any report (option A); no phase clock runs.
+                        if detailed_timing_enabled:
+                            source_read_timer = metrics.measure("pythonRtmSourceReadTime")
+                            arrow_prep_timer = metrics.measure("pythonRtmArrowPreparationTime")
+                            permission_wait_timer = metrics.measure(
+                                "pythonRtmPollPermissionWaitTime"
+                            )
+                            metrics.measure("pythonDataWriteTime")
+                        # The pandas-backed conversion warm-up is NOT done here. When on it runs
+                        # lazily, once per process, before the first TIMED tuple conversion (see
+                        # records_to_arrow_batches); native-IPC and empty-only connectors never
+                        # tuple-convert, and a disabled task never passes a timer, so neither warms
+                        # and pythonInitTime is unchanged.
+                        metrics.set_current_timestamp("initTimestampMs")
+                        metrics.set_current_timestamp("finishTimestampMs")
+                        metrics.measure("pythonExecutionDurationMs")
                         write_int(0, outfile)
+                        report_metrics(outfile, metrics.to_dict())
                     elif func_id == POLL_FUNC_ID:
                         assert partition_reader is not None, (
                             "Real-time partition has not been initialized"
                         )
-                        poll_func(
-                            partition_reader,
-                            data_source,
-                            schema,
-                            max_arrow_batch_size,
-                            infile,
-                            outfile,
-                        )
+                        # When on, the three handles were created at init; when off they are
+                        # None and poll_func collects no phase timing.
+                        assert (not detailed_timing_enabled) or (
+                            source_read_timer is not None
+                            and arrow_prep_timer is not None
+                            and permission_wait_timer is not None
+                        ), "Real-time phase timers have not been initialized"
+                        with metrics.measure("pythonExecutionDurationMs"):
+                            poll_func(
+                                partition_reader,
+                                data_source,
+                                schema,
+                                max_arrow_batch_size,
+                                infile,
+                                outfile,
+                                detailed_timing_enabled,
+                                source_read_timer,
+                                arrow_prep_timer,
+                                permission_wait_timer,
+                            )
+                        metrics.set_current_timestamp("finishTimestampMs")
+                        report_metrics(outfile, metrics.to_dict())
                 else:
                     raise IllegalArgumentException(
                         errorClass="UNSUPPORTED_OPERATION",

@@ -24,6 +24,7 @@ import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
+import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory, Scan}
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, PartitionOffset, SupportsRealTimeMode, SupportsRealTimeRead}
 import org.apache.spark.sql.connector.read.streaming.SupportsRealTimeRead.RecordStatus
@@ -103,6 +104,8 @@ private[sql] class RealTimeBatchReaderWrap(
   }
 
   override def get(): InternalRow = reader.get()
+
+  override def currentMetricsValues(): Array[CustomTaskMetric] = reader.currentMetricsValues()
 
   override def close(): Unit = {
     try {

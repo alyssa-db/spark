@@ -19,9 +19,11 @@ package org.apache.spark.sql.execution.datasources.v2.python
 import org.apache.spark.TaskContext
 import org.apache.spark.api.python.PythonFunction
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.connector.read.streaming.PartitionOffset
 import org.apache.spark.sql.execution.datasources.v2.SupportsRealTimeBatchRead
+import org.apache.spark.sql.execution.python.PythonSQLMetrics
 import org.apache.spark.sql.execution.python.streaming.PythonRealTimeSourceRunner
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.TaskCompletionListener
@@ -35,6 +37,9 @@ private[sql] class PythonRealTimePartitionReaderFactory(
     schema: StructType,
     maxRecords: Int,
     batchDelayNs: Long,
+    // Exposed as a val so a test can observe the value captured at stream construction (S5/H4):
+    // the reader factory must carry the flag read once at query start, never a later conf value.
+    val detailedTimingEnabled: Boolean,
     workerEnvVars: Map[String, String]) extends PartitionReaderFactory {
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     val input = partition.asInstanceOf[PythonRealTimeInputPartition]
@@ -42,7 +47,7 @@ private[sql] class PythonRealTimePartitionReaderFactory(
       override val partitionIndex: Int = input.index
       private val runner = new PythonRealTimeSourceRunner(
         function, schema, maxRecords, input.pickledPartition, input.index, None,
-        workerEnvVars, batchDelayNs)
+        workerEnvVars, batchDelayNs, detailedTimingEnabled)
       private var row: InternalRow = _
       try {
         runner.init()
@@ -69,7 +74,24 @@ private[sql] class PythonRealTimePartitionReaderFactory(
       override def hasPendingRecords: Boolean = runner.hasPendingRecords
       override def completedOffset: Option[PartitionOffset] =
         runner.getOffset().map(PythonStreamingSourcePartitionOffset)
+      override def currentMetricsValues(): Array[CustomTaskMetric] =
+        runner.currentMetricsValues.toSeq.map { case (name, value) =>
+          PythonRealTimePartitionReaderFactory.taskMetric(name, value)
+        }.toArray
       override def close(): Unit = runner.stop()
     }
   }
+}
+
+private[sql] object PythonRealTimePartitionReaderFactory {
+  // RTM batching metrics whose per-task value is a running maximum and must merge as a maximum.
+  val peakMetricNames: Set[String] =
+    PythonSQLMetrics.pythonRealTimeBatchRowsMaxMetricsDesc.keySet ++
+      PythonSQLMetrics.pythonRealTimeBatchBytesMaxMetricsDesc.keySet
+
+  // Peak metrics get a max-merging task metric so an in-task multi-partition merge (k-way
+  // coalescing) takes the maximum; all other names use the default summing task metric.
+  def taskMetric(name: String, value: Long): CustomTaskMetric =
+    if (peakMetricNames.contains(name)) new PythonCustomMaxTaskMetric(name, value)
+    else new PythonCustomTaskMetric(name, value)
 }

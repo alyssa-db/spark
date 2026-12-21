@@ -21,6 +21,8 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.metric.CustomMetric
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
+import org.apache.spark.sql.execution.python.streaming.PythonStreamingSourceRunner
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SupportsMetadata
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
@@ -37,12 +39,23 @@ class PythonScan(
     // leak across scans that share the same `PythonDataSourceV2` (see `PythonScanBuilder`).
     readInfo: Option[PythonDataSourceReadInfo] = None
 ) extends Scan with SupportsMetadata {
+  private var streamingRunner: Option[PythonStreamingSourceRunner] = None
+
+  // Captured once at scan construction (query start): the single source for the RTM phase-metric
+  // DECLARATION. The executor reader (PythonMicroBatchStreamBase) captures the same conf at stream
+  // construction, also at query start, for COLLECTION. A session conf change after the query starts
+  // splits neither (both already fixed), and a restart re-reads both -- so declaration and
+  // collection always agree for a run (S5 / H4, exercised by V-CAPTURE).
+  private val detailedTimingEnabled =
+    SQLConf.get.getConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_DETAILED_TIMING_ENABLED)
+
   override def toBatch: Batch = new PythonBatch(ds, shortName, outputSchema, options, readInfo)
 
   override def toMicroBatchStream(checkpointLocation: String): MicroBatchStream = {
     val runner = PythonMicroBatchStream.createPythonStreamingSourceRunner(
       ds, shortName, outputSchema, options)
     runner.init()
+    streamingRunner = Some(runner)
 
     val supportedFeatures = runner.checkSupportedFeatures()
 
@@ -72,8 +85,13 @@ class PythonScan(
 
   override def readSchema(): StructType = outputSchema
 
-  override def supportedCustomMetrics(): Array[CustomMetric] =
-    ds.source.createPythonMetrics()
+  override def supportedCustomMetrics(): Array[CustomMetric] = {
+    if (streamingRunner.exists(_.isRealTimeMode)) {
+      ds.source.createPythonRealTimeMetrics(detailedTimingEnabled)
+    } else {
+      ds.source.createPythonMetrics()
+    }
+  }
 
   override def columnarSupportMode(): Scan.ColumnarSupportMode =
     Scan.ColumnarSupportMode.UNSUPPORTED

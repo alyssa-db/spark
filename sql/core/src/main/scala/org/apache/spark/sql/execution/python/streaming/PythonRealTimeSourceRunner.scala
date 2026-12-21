@@ -53,7 +53,8 @@ class PythonRealTimeSourceRunner(
     partitionIndex: Int,
     jobArtifactUUID: Option[String],
     workerEnvVars: Map[String, String],
-    batchDelayNs: Long) extends Logging {
+    batchDelayNs: Long,
+    detailedTimingEnabled: Boolean) extends Logging {
 
   import PythonStreamingSourceRunner._
 
@@ -70,6 +71,7 @@ class PythonRealTimeSourceRunner(
   private val workerKillInitiated = new AtomicBoolean(false)
   private val arrowResourcesClosed = new AtomicBoolean(false)
   private var initialized = false
+  private var metricValues: PythonRealTimeMetrics = _
   private var worker: Option[PythonWorker] = None
   private var workerFactory: Option[PythonWorkerFactory] = None
   private var dataOut: DataOutputStream = _
@@ -119,7 +121,12 @@ class PythonRealTimeSourceRunner(
   private[streaming] def createWorkerFactory(): PythonWorkerFactory =
     new PythonWorkerFactory(pythonExec, workerModule, envVars.asScala.toMap, false)
 
+  // Total time ends at the last completed response and excludes subsequent idle and close.
+  def currentMetricsValues: Map[String, Long] = metricValues.snapshot
+
   def init(): Unit = {
+    metricValues = new PythonRealTimeMetrics(
+      System.currentTimeMillis(), pickledPartition.length, detailedTimingEnabled)
     envVars.put("SPARK_LOCAL_DIRS",
       env.blockManager.diskBlockManager.localDirs.map(_.getPath()).mkString(","))
     envVars.put("SPARK_AUTH_SOCKET_TIMEOUT", conf.get(PYTHON_AUTH_SOCKET_TIMEOUT).toString)
@@ -161,6 +168,10 @@ class PythonRealTimeSourceRunner(
     PythonWorkerUtils.writeUTF(outputSchema.json, dataOut)
     dataOut.writeInt(maxRecordsPerBatch)
     dataOut.writeLong(batchDelayNs)
+    // One new wire field right after batchDelayNs (executor init only; the driver/planner path does
+    // not use this runner). 1 enables the four RTM phase timers, 0 disables them. Every executor
+    // request producer (including test harnesses) must write this int in lockstep.
+    dataOut.writeInt(if (detailedTimingEnabled) 1 else 0)
     dataOut.flush()
     require(readStatus(dataIn, "initialize real-time reader") == 0)
 
@@ -168,6 +179,7 @@ class PythonRealTimeSourceRunner(
     PythonWorkerUtils.writeBytes(pickledPartition, dataOut)
     dataOut.flush()
     require(readStatus(dataIn, "initialize real-time partition") == 0)
+    metricValues.readReport(dataIn)
     initialized = true
   }
 
@@ -223,7 +235,8 @@ class PythonRealTimeSourceRunner(
 
   private def startArrowResponse(): Unit = {
     require(readStatus(responseInput, "poll") == SpecialLengths.START_ARROW_STREAM)
-    arrowRows = Some(IncrementalArrowRows(responseInput, allocator, outputSchema))
+    arrowRows = Some(IncrementalArrowRows(
+      responseInput, allocator, outputSchema, metricValues.addReceivedBatch))
   }
 
   private def readNextArrowRow(): Option[InternalRow] = {
@@ -252,7 +265,12 @@ class PythonRealTimeSourceRunner(
 
   private def completePoll(): Unit = {
     require(responseInput.read() == -1, "Unexpected bytes after Arrow response")
-    currentOffset = Some(PythonRealTimePollCompletion.read(dataIn))
+    val offset = PythonRealTimePollCompletion.read(dataIn)
+    metricValues.readReport(dataIn)
+    // Only reached once the offset and metrics report parsed; count every completed response here,
+    // including an empty one (an empty response still completes through this path).
+    metricValues.countResponse()
+    currentOffset = Some(offset)
     responseInput = null
   }
 
@@ -422,15 +440,98 @@ private[streaming] object PythonRealTimeStopUtils {
   }
 }
 
+private[streaming] final class PythonRealTimeMetrics(
+    startTime: Long, partitionBytes: Long, detailedTimingEnabled: Boolean) {
+  // Batch rows/count/bytes and their peaks are measured at the JVM batch-load seam (one update per
+  // successfully loaded record-batch message); responses are counted once per fully-parsed poll.
+  // Python reports only the boot, init and finish timestamps and the execution duration.
+  private var receivedBytes = 0L
+  private var batchBytesMax = 0L
+  private var batchCount = 0L
+  private var rowsTotal = 0L
+  private var rowsMax = 0L
+  private var responseCount = 0L
+  // The four phase keys are present only when detailed timing is enabled (option A: when disabled
+  // they are uncollected and must never surface, not even as a 0). Broad timers are always here.
+  private var timings: Map[String, Long] = Map(
+    "pythonBootTime" -> 0L,
+    "pythonInitTime" -> 0L,
+    "pythonTotalTime" -> 0L,
+    "pythonProcessingTime" -> 0L) ++ (
+    if (detailedTimingEnabled) {
+      Map(
+        "pythonRtmSourceReadTime" -> 0L,
+        "pythonRtmArrowPreparationTime" -> 0L,
+        "pythonRtmArrowOutputTime" -> 0L,
+        "pythonRtmPollPermissionWaitTime" -> 0L)
+    } else {
+      Map.empty[String, Long]
+    })
+
+  // One successful loadNextBatch delivers one record-batch IPC message: its row count
+  // (root.getRowCount) and wire bytes (the Arrow reader's bytesRead delta) are known together.
+  def addReceivedBatch(rows: Long, bytes: Long): Unit = {
+    receivedBytes += bytes
+    batchCount += 1
+    rowsTotal += rows
+    if (bytes > batchBytesMax) batchBytesMax = bytes
+    if (rows > rowsMax) rowsMax = rows
+  }
+
+  // Counted in completePoll after the offset and metrics report parse succeeds, so every fully
+  // completed response is counted exactly once, including an empty (no-batch) response.
+  def countResponse(): Unit = responseCount += 1
+
+  def snapshot: Map[String, Long] = timings ++ Map(
+    "pythonDataSent" -> partitionBytes,
+    // pythonDataReceived is the byte total; no separate bytes-total metric (would duplicate it).
+    "pythonDataReceived" -> receivedBytes,
+    "pythonRtmBatchBytesMax" -> batchBytesMax,
+    "pythonRtmBatchesReceived" -> batchCount,
+    "pythonRtmBatchRowsReceived" -> rowsTotal,
+    "pythonRtmBatchRowsMax" -> rowsMax,
+    "pythonRtmResponsesCompleted" -> responseCount)
+
+  def readReport(input: DataInputStream): Unit = {
+    require(PythonStreamingSourceRunner.readStatus(input, "metrics") == SpecialLengths.METRICS_DATA)
+    val report = BasePythonRunner.readWorkerMetrics(input)
+    val initializationStart = math.max(startTime, report("bootTimestampMs"))
+    // Each report replaces the cumulative snapshot through the latest completed response.
+    val base = Map(
+      "pythonBootTime" -> (initializationStart - startTime),
+      "pythonInitTime" -> (report("initTimestampMs") - initializationStart),
+      "pythonTotalTime" -> (report("finishTimestampMs") - startTime),
+      "pythonProcessingTime" -> report("pythonExecutionDurationMs"))
+    // When detailed timing is enabled, read the four phase keys with the STRICT report(key)
+    // contract (same as the timestamp keys above): Python registers all four at partition init, so
+    // every report carries them and a missing key is a protocol break that must fail loudly, never
+    // masked by a 0 default. The arrow-output metric is carried by the serializer's shared
+    // collector key `pythonDataWriteTime`, mapped to the RTM name here. When disabled (option A),
+    // the worker emits none of these keys and the scan declares no descriptor for them, so we
+    // neither read nor require them and the snapshot has no phase entries (never a 0 read as seen).
+    timings = if (detailedTimingEnabled) {
+      base ++ Map(
+        "pythonRtmSourceReadTime" -> report("pythonRtmSourceReadTime"),
+        "pythonRtmArrowPreparationTime" -> report("pythonRtmArrowPreparationTime"),
+        "pythonRtmArrowOutputTime" -> report("pythonDataWriteTime"),
+        "pythonRtmPollPermissionWaitTime" -> report("pythonRtmPollPermissionWaitTime"))
+    } else {
+      base
+    }
+  }
+}
+
 private[streaming] object IncrementalArrowRows {
   def apply(
       input: InputStream,
       allocator: BufferAllocator,
-      outputSchema: StructType): IncrementalArrowRows = {
+      outputSchema: StructType,
+      addReceivedBatch: (Long, Long) => Unit = (_, _) => ()): IncrementalArrowRows = {
     val messageReader = new StrictArrowMessageChannelReader(input, allocator)
     val reader = new ArrowStreamReader(messageReader, allocator)
     try {
-      new IncrementalArrowRows(reader, reader.getVectorSchemaRoot(), outputSchema)
+      new IncrementalArrowRows(
+        reader, reader.getVectorSchemaRoot(), outputSchema, addReceivedBatch)
     } catch {
       case error: Throwable =>
         try {
@@ -478,7 +579,8 @@ private final class StrictArrowMessageChannelReader(
 private[streaming] final class IncrementalArrowRows private (
     reader: ArrowStreamReader,
     root: org.apache.arrow.vector.VectorSchemaRoot,
-    outputSchema: StructType) extends AutoCloseable {
+    outputSchema: StructType,
+    addReceivedBatch: (Long, Long) => Unit) extends AutoCloseable {
   private val closed = new AtomicBoolean(false)
   private val schema = ArrowUtils.fromArrowSchema(root.getSchema())
   if (!schema.sameType(outputSchema)) {
@@ -495,12 +597,16 @@ private[streaming] final class IncrementalArrowRows private (
     }
     try {
       while (!currentRows.hasNext) {
+        val bytesReadBefore = reader.bytesRead()
         if (!reader.loadNextBatch()) {
           close()
           return None
         }
+        // Both the row count and the record-batch IPC message's wire bytes are known here.
+        val rowCount = root.getRowCount
+        addReceivedBatch(rowCount.toLong, reader.bytesRead() - bytesReadBefore)
         val batch = new ColumnarBatch(vectors)
-        batch.setNumRows(root.getRowCount)
+        batch.setNumRows(rowCount)
         currentRows = batch.rowIterator().asScala
       }
       Some(currentRows.next().copy())

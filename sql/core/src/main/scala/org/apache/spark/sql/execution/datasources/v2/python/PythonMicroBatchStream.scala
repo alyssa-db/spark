@@ -49,6 +49,11 @@ abstract class PythonMicroBatchStreamBase(
 
   private val batchDelayNs =
     SQLConf.get.getConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY)
+  // Captured ONCE at stream construction (query startup), like batchDelayNs. PythonScan captures
+  // the same conf at scan construction (also query startup) for the metric declaration, so a
+  // session conf change after the query starts cannot split declaration from collection.
+  private val detailedTimingEnabled =
+    SQLConf.get.getConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_DETAILED_TIMING_ENABLED)
   private val maxRecords = SQLConf.get.arrowMaxRecordsPerBatch
   private val dataSourceFunction = ds.source.createPythonFunction(
     ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema)).dataSource)
@@ -107,7 +112,8 @@ abstract class PythonMicroBatchStreamBase(
   override def createReaderFactory(): PartitionReaderFactory = {
     if (runner.isRealTimeMode) {
       new PythonRealTimePartitionReaderFactory(
-        dataSourceFunction, outputSchema, maxRecords, batchDelayNs, workerEnvVars)
+        dataSourceFunction, outputSchema, maxRecords, batchDelayNs, detailedTimingEnabled,
+        workerEnvVars)
     } else {
       new PythonStreamingPartitionReaderFactory(
         ds.source, readInfo.func, outputSchema, None, None)
