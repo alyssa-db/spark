@@ -53,8 +53,7 @@ class PythonRealTimeSourceRunner(
     partitionIndex: Int,
     jobArtifactUUID: Option[String],
     workerEnvVars: Map[String, String],
-    batchDelayNs: Long,
-    detailedTimingEnabled: Boolean) extends Logging {
+    batchDelayNs: Long) extends Logging {
 
   import PythonStreamingSourceRunner._
 
@@ -125,8 +124,7 @@ class PythonRealTimeSourceRunner(
   def currentMetricsValues: Map[String, Long] = metricValues.snapshot
 
   def init(): Unit = {
-    metricValues = new PythonRealTimeMetrics(
-      System.currentTimeMillis(), pickledPartition.length, detailedTimingEnabled)
+    metricValues = new PythonRealTimeMetrics(System.currentTimeMillis(), pickledPartition.length)
     envVars.put("SPARK_LOCAL_DIRS",
       env.blockManager.diskBlockManager.localDirs.map(_.getPath()).mkString(","))
     envVars.put("SPARK_AUTH_SOCKET_TIMEOUT", conf.get(PYTHON_AUTH_SOCKET_TIMEOUT).toString)
@@ -168,10 +166,6 @@ class PythonRealTimeSourceRunner(
     PythonWorkerUtils.writeUTF(outputSchema.json, dataOut)
     dataOut.writeInt(maxRecordsPerBatch)
     dataOut.writeLong(batchDelayNs)
-    // One new wire field right after batchDelayNs (executor init only; the driver/planner path does
-    // not use this runner). 1 enables the four RTM phase timers, 0 disables them. Every executor
-    // request producer (including test harnesses) must write this int in lockstep.
-    dataOut.writeInt(if (detailedTimingEnabled) 1 else 0)
     dataOut.flush()
     require(readStatus(dataIn, "initialize real-time reader") == 0)
 
@@ -440,8 +434,7 @@ private[streaming] object PythonRealTimeStopUtils {
   }
 }
 
-private[streaming] final class PythonRealTimeMetrics(
-    startTime: Long, partitionBytes: Long, detailedTimingEnabled: Boolean) {
+private[streaming] final class PythonRealTimeMetrics(startTime: Long, partitionBytes: Long) {
   // Batch rows/count/bytes and their peaks are measured at the JVM batch-load seam (one update per
   // successfully loaded record-batch message); responses are counted once per fully-parsed poll.
   // Python reports only the boot, init and finish timestamps and the execution duration.
@@ -451,22 +444,15 @@ private[streaming] final class PythonRealTimeMetrics(
   private var rowsTotal = 0L
   private var rowsMax = 0L
   private var responseCount = 0L
-  // The four phase keys are present only when detailed timing is enabled (option A: when disabled
-  // they are uncollected and must never surface, not even as a 0). Broad timers are always here.
-  private var timings: Map[String, Long] = Map(
+  private var timings = Map(
     "pythonBootTime" -> 0L,
     "pythonInitTime" -> 0L,
     "pythonTotalTime" -> 0L,
-    "pythonProcessingTime" -> 0L) ++ (
-    if (detailedTimingEnabled) {
-      Map(
-        "pythonRtmSourceReadTime" -> 0L,
-        "pythonRtmArrowPreparationTime" -> 0L,
-        "pythonRtmArrowOutputTime" -> 0L,
-        "pythonRtmPollPermissionWaitTime" -> 0L)
-    } else {
-      Map.empty[String, Long]
-    })
+    "pythonProcessingTime" -> 0L,
+    "pythonRtmSourceReadTime" -> 0L,
+    "pythonRtmArrowPreparationTime" -> 0L,
+    "pythonRtmArrowOutputTime" -> 0L,
+    "pythonRtmPollPermissionWaitTime" -> 0L)
 
   // One successful loadNextBatch delivers one record-batch IPC message: its row count
   // (root.getRowCount) and wire bytes (the Arrow reader's bytesRead delta) are known together.
@@ -497,27 +483,21 @@ private[streaming] final class PythonRealTimeMetrics(
     val report = BasePythonRunner.readWorkerMetrics(input)
     val initializationStart = math.max(startTime, report("bootTimestampMs"))
     // Each report replaces the cumulative snapshot through the latest completed response.
-    val base = Map(
+    timings = Map(
       "pythonBootTime" -> (initializationStart - startTime),
       "pythonInitTime" -> (report("initTimestampMs") - initializationStart),
       "pythonTotalTime" -> (report("finishTimestampMs") - startTime),
-      "pythonProcessingTime" -> report("pythonExecutionDurationMs"))
-    // When detailed timing is enabled, read the four phase keys with the STRICT report(key)
-    // contract (same as the timestamp keys above): Python registers all four at partition init, so
-    // every report carries them and a missing key is a protocol break that must fail loudly, never
-    // masked by a 0 default. The arrow-output metric is carried by the serializer's shared
-    // collector key `pythonDataWriteTime`, mapped to the RTM name here. When disabled (option A),
-    // the worker emits none of these keys and the scan declares no descriptor for them, so we
-    // neither read nor require them and the snapshot has no phase entries (never a 0 read as seen).
-    timings = if (detailedTimingEnabled) {
-      base ++ Map(
-        "pythonRtmSourceReadTime" -> report("pythonRtmSourceReadTime"),
-        "pythonRtmArrowPreparationTime" -> report("pythonRtmArrowPreparationTime"),
-        "pythonRtmArrowOutputTime" -> report("pythonDataWriteTime"),
-        "pythonRtmPollPermissionWaitTime" -> report("pythonRtmPollPermissionWaitTime"))
-    } else {
-      base
-    }
+      "pythonProcessingTime" -> report("pythonExecutionDurationMs"),
+      // RTM phase timers. Python registers all four keys at partition init, so every report -- the
+      // init report and empty/no-batch responses included -- carries them as cumulative ms. Read
+      // each with the strict report(key) contract (same as the timestamp keys above): a missing key
+      // is a protocol break and must fail loudly, not be masked by a 0 default. The arrow-output
+      // metric is carried by the serializer's shared collector key `pythonDataWriteTime`, mapped to
+      // the RTM name here at the seam.
+      "pythonRtmSourceReadTime" -> report("pythonRtmSourceReadTime"),
+      "pythonRtmArrowPreparationTime" -> report("pythonRtmArrowPreparationTime"),
+      "pythonRtmArrowOutputTime" -> report("pythonDataWriteTime"),
+      "pythonRtmPollPermissionWaitTime" -> report("pythonRtmPollPermissionWaitTime"))
   }
 }
 

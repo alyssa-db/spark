@@ -150,109 +150,25 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     source
   }
 
-  private val phaseTimingMetricNames = Set(
-    "pythonRtmSourceReadTime", "pythonRtmArrowPreparationTime", "pythonRtmArrowOutputTime",
-    "pythonRtmPollPermissionWaitTime")
-
-  // The scan's declared metric names after real-time preparation, excluding the four phase timers.
-  private val nonPhaseRealTimeMetricNames =
-    Set("pythonDataSent", "pythonDataReceived", "pythonBootTime", "pythonInitTime",
-      "pythonTotalTime", "pythonProcessingTime") ++ PythonRealTimeSourceSuite.batchingMetricNames
-
-  private def declaredMetricNamesAfterPrepare(): Set[String] = {
+  test("Python scan declares timing metrics only after real-time preparation") {
+    registerSource()
     val ds = new PythonDataSourceV2
     ds.setShortName(sourceName)
     val scan = new PythonScan(ds, sourceName, StructType.fromDDL("id INT"),
       new CaseInsensitiveStringMap(Map.empty[String, String].asJava), Array.empty)
     val sizes = Set("pythonDataSent", "pythonDataReceived")
     assert(scan.supportedCustomMetrics().map(_.name).toSet == sizes)
-    var declared: Set[String] = Set.empty
     withTempDir { directory =>
       val stream = scan.toMicroBatchStream(directory.getCanonicalPath)
       try {
         assert(scan.supportedCustomMetrics().map(_.name).toSet == sizes)
         stream.asInstanceOf[SupportsRealTimeMode].prepareForRealTimeMode()
-        declared = scan.supportedCustomMetrics().map(_.name).toSet
+        assert(scan.supportedCustomMetrics().map(_.name).toSet == sizes ++ Set(
+          "pythonBootTime", "pythonInitTime", "pythonTotalTime", "pythonProcessingTime",
+          "pythonRtmSourceReadTime", "pythonRtmArrowPreparationTime", "pythonRtmArrowOutputTime",
+          "pythonRtmPollPermissionWaitTime") ++
+          PythonRealTimeSourceSuite.batchingMetricNames)
       } finally stream.stop()
-    }
-    declared
-  }
-
-  test("Python scan declares timing metrics only after real-time preparation (detailed on)") {
-    registerSource()
-    withSQLConf(
-      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_DETAILED_TIMING_ENABLED.key -> "true") {
-      assert(
-        declaredMetricNamesAfterPrepare() ==
-          nonPhaseRealTimeMetricNames ++ phaseTimingMetricNames)
-    }
-  }
-
-  test("Python scan omits the four phase timing descriptors when detailed timing is off") {
-    // Option A: with the default-off flag, the scan declares the non-phase metrics (counters,
-    // bytes, broad timers) exactly as when on, but NONE of the four phase descriptors -- a disabled
-    // worker's uncollected phases never surface in the metric set or UI. The detailed-on test above
-    // is the control that the four names appear when enabled.
-    registerSource()
-    for (confValue <- Seq(None, Some("false"))) {
-      val extra = confValue
-        .map(v => Seq(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_DETAILED_TIMING_ENABLED.key -> v))
-        .getOrElse(Seq.empty)
-      withSQLConf(extra: _*) {
-        val declared = declaredMetricNamesAfterPrepare()
-        assert(declared == nonPhaseRealTimeMetricNames)
-        assert(phaseTimingMetricNames.forall(!declared.contains(_)))
-      }
-    }
-  }
-
-  test("detailed-timing flag is captured at scan construction, not re-read on later conf change") {
-    // S5 / H4: the scan captures the flag once at construction. Flipping the session conf after
-    // that must not change which metrics it declares, so declaration cannot drift from the executor
-    // reader, which captures the same value at query start.
-    registerSource()
-    withSQLConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_DETAILED_TIMING_ENABLED.key -> "true") {
-      val ds = new PythonDataSourceV2
-      ds.setShortName(sourceName)
-      val scan = new PythonScan(ds, sourceName, StructType.fromDDL("id INT"),
-        new CaseInsensitiveStringMap(Map.empty[String, String].asJava), Array.empty)
-      withTempDir { directory =>
-        val stream = scan.toMicroBatchStream(directory.getCanonicalPath)
-        try {
-          stream.asInstanceOf[SupportsRealTimeMode].prepareForRealTimeMode()
-          // Flip the conf to false AFTER the scan and stream are constructed.
-          withSQLConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_DETAILED_TIMING_ENABLED.key -> "false") {
-            // Declaration side: still reflects the value captured at construction (true), not flip.
-            assert(phaseTimingMetricNames.subsetOf(scan.supportedCustomMetrics().map(_.name).toSet))
-            // Executor/reader side (R2-F1): the ORIGINAL stream's reader factory carries the value
-            // captured at construction (true). createReaderFactory() runs every epoch, so if the
-            // stream re-read SQLConf here it would now observe false; asserting the actual factory
-            // field (not isInstanceOf or the descriptor set) proves it does not re-read (S5 / H4).
-            val originalFactory = stream.createReaderFactory()
-              .asInstanceOf[PythonRealTimePartitionReaderFactory]
-            assert(originalFactory.detailedTimingEnabled,
-              "reader factory must keep the flag captured at construction (true) after a conf flip")
-            // A NEW query under the flipped value captures false on BOTH sides: its reader factory
-            // carries false and its scan declares no phase descriptors.
-            val offDs = new PythonDataSourceV2
-            offDs.setShortName(sourceName)
-            val offScan = new PythonScan(offDs, sourceName, StructType.fromDDL("id INT"),
-              new CaseInsensitiveStringMap(Map.empty[String, String].asJava), Array.empty)
-            withTempDir { offDirectory =>
-              val offStream = offScan.toMicroBatchStream(offDirectory.getCanonicalPath)
-              try {
-                offStream.asInstanceOf[SupportsRealTimeMode].prepareForRealTimeMode()
-                val offFactory = offStream.createReaderFactory()
-                  .asInstanceOf[PythonRealTimePartitionReaderFactory]
-                assert(!offFactory.detailedTimingEnabled,
-                  "a stream built under the flipped-off conf must capture false")
-                assert(offScan.supportedCustomMetrics().map(_.name).toSet ==
-                  nonPhaseRealTimeMetricNames)
-              } finally offStream.stop()
-            }
-          }
-        } finally stream.stop()
-      }
     }
   }
 
@@ -262,9 +178,6 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       SQLConf.STREAMING_OFFSET_LOG_FORMAT_VERSION.key -> "1",
       SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
       SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
-      // This test asserts the four phase metrics are declared and populated, so enable detailed
-      // timing explicitly (the flag defaults to off).
-      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_DETAILED_TIMING_ENABLED.key -> "true",
       SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
       SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
         "false") {
@@ -400,99 +313,6 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             }
           }
           info(evidence.replace("\n", "\\n").replace("\r", "\\r"))
-        } finally {
-          PythonRealTimeSinkGate.release.countDown()
-          try query.stop() finally LowLatencyClock.setClock(previousClock)
-        }
-      }
-    }
-  }
-
-  test("RTM scan off: counters and broad timers populated but no phase metrics") {
-    // R-F5 (executor side, option A): a REAL off query's executed RTM scan must declare and carry
-    // the counters and broad timers (populated) while carrying NONE of the four phase metrics. This
-    // is the default-off end-to-end counterpart of the detailed-on exposes test above.
-    registerSource()
-    withSQLConf(
-      SQLConf.STREAMING_OFFSET_LOG_FORMAT_VERSION.key -> "1",
-      SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
-      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
-      // Detailed timing left at its default (off); assert the phase metrics are absent end-to-end.
-      SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
-      SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
-        "false") {
-      withTempDir { directory =>
-        val checkpoint = new File(directory, "checkpoint").getCanonicalPath
-        val previousClock = LowLatencyClock.getClock
-        LowLatencyClock.setClock(new ManualClock(0L))
-        PythonRealTimeSinkGate.firstRow = new CountDownLatch(1)
-        PythonRealTimeSinkGate.release = new CountDownLatch(1)
-        val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
-        val query = spark.readStream.format(sourceName).load().writeStream
-          .outputMode("update").option("checkpointLocation", checkpoint)
-          .option("mode", "atLeastOnce").foreach(new ForeachWriter[Row] {
-            override def open(partitionId: Long, epochId: Long): Boolean = true
-            override def process(row: Row): Unit = {
-              seen.add(row.getInt(0))
-              LowLatencyClock.getClock.asInstanceOf[ManualClock].setTime(2000L)
-              if (row.getInt(0) == 1) {
-                PythonRealTimeSinkGate.firstRow.countDown()
-                require(PythonRealTimeSinkGate.release.await(30, TimeUnit.SECONDS))
-              }
-            }
-            override def close(errorOrNull: Throwable): Unit = {}
-          }).trigger(RealTimeTrigger("1 second")).start()
-        try {
-          assert(PythonRealTimeSinkGate.firstRow.await(30, TimeUnit.SECONDS),
-            query.exception.toString)
-          val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
-          val batchExecution = execution.lastExecution
-          val batchId = batchExecution.currentBatchId
-          val scans = batchExecution.executedPlan.collect {
-            case scan: RealTimeStreamScanExec => scan
-          }
-          assert(scans.size == 1)
-          val scan = scans.head
-          val names = scan.metrics.keySet
-          // Executor-side option A: none of the four phase metrics are present.
-          assert(phaseTimingMetricNames.forall(!names.contains(_)),
-            s"off query declared phase metrics: ${names.intersect(phaseTimingMetricNames)}")
-          // The counters and broad timers ARE present (equal to C).
-          assert(nonPhaseRealTimeMetricNames.subsetOf(names))
-          assert(
-            scan.scan.supportedCustomMetrics().map(_.name).toSet == nonPhaseRealTimeMetricNames)
-          PythonRealTimeSinkGate.release.countDown()
-          // Let the query process all three rows and durably commit before stopping (mirrors the
-          // detailed-on exposes test); stopping immediately would cut off rows 2 and 3.
-          val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
-          val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
-          eventually(timeout(60.seconds)) {
-            withClue(s"batchId=$batchId: ") {
-              assert(query.exception.isEmpty, query.exception.toString)
-              assert(commits.get(batchId).nonEmpty)
-              val entry = offsets.get(batchId)
-              assert(entry.nonEmpty)
-              assert(parse(entry.get.offsets.head.get.json()) == parse("""{"0":3}"""))
-            }
-          }
-          query.stop()
-          eventually(timeout(60.seconds)) {
-            assert(query.exception.isEmpty, query.exception.toString)
-            assert(seen.value.asScala.map(_.intValue()).toVector == Vector(1, 2, 3))
-            val raw =
-              nonPhaseRealTimeMetricNames.map(name => name -> scan.metrics(name).value).toMap
-            assert(raw("pythonDataSent") > 0L)
-            assert(raw("pythonDataReceived") > 0L)
-            // R2-F2: the broad timers are not just present, they carry real values on the off path
-            // (same invariants as the detailed-on exposes test); a mutant writing 0 on the off
-            // branch would fail here. The connector poll() sleeps 20ms before returning rows.
-            assert(raw("pythonProcessingTime") >= 20L)
-            assert(raw("pythonTotalTime") >= raw("pythonProcessingTime"))
-            assert(raw("pythonRtmBatchesReceived") == 3L)
-            assert(raw("pythonRtmBatchRowsReceived") == 3L)
-            // No phase metric escaped into the running scan's values.
-            assert(phaseTimingMetricNames.forall(!scan.metrics.contains(_)))
-          }
         } finally {
           PythonRealTimeSinkGate.release.countDown()
           try query.stop() finally LowLatencyClock.setClock(previousClock)
@@ -1000,7 +820,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val previous = LowLatencyClock.getClock
           LowLatencyClock.setClock(clock)
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 2, 1000000000L, true, function.envVars.asScala.toMap)
+            function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
             .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {
@@ -1067,7 +887,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           }
           val previous = LowLatencyClock.getClock
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 2, 1000000000L, true, function.envVars.asScala.toMap)
+            function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
             .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
           LowLatencyClock.setClock(clock)
@@ -1107,7 +927,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
       val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
         val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 1, 1000000000L, true, function.envVars.asScala.toMap)
+          function, schema, 1, 1000000000L, function.envVars.asScala.toMap)
           .createReader(PythonRealTimeInputPartition(0, input))
           .asInstanceOf[SupportsRealTimeBatchRead]
         val wrapper = new RealTimeBatchReaderWrap(
@@ -1168,8 +988,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
         val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, if (mode == "empty") 2 else 1, 0L, true,
-            function.envVars.asScala.toMap)
+            function, schema, if (mode == "empty") 2 else 1, 0L, function.envVars.asScala.toMap)
             .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
           def position: Option[String] = reader.completedOffset.map(
@@ -2087,7 +1906,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           LowLatencyClock.setClock(new ManualClock(0L))
           try {
             val reader = new PythonRealTimePartitionReaderFactory(
-              function, schema, cap, 0L, true, function.envVars.asScala.toMap)
+              function, schema, cap, 0L, function.envVars.asScala.toMap)
               .createReader(PythonRealTimeInputPartition(0, input))
               .asInstanceOf[SupportsRealTimeBatchRead]
             val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
@@ -2162,7 +1981,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           LowLatencyClock.setClock(new ManualClock(0L))
           try {
             val reader = new PythonRealTimePartitionReaderFactory(
-              function, schema, cap, 0L, true, function.envVars.asScala.toMap)
+              function, schema, cap, 0L, function.envVars.asScala.toMap)
               .createReader(PythonRealTimeInputPartition(0, input))
               .asInstanceOf[SupportsRealTimeBatchRead]
             val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
@@ -2227,7 +2046,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         }
         val previous = LowLatencyClock.getClock
         val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 2, 1000000000L, true, function.envVars.asScala.toMap)
+          function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
           .createReader(PythonRealTimeInputPartition(0, input))
           .asInstanceOf[SupportsRealTimeBatchRead]
         LowLatencyClock.setClock(clock)
@@ -2285,7 +2104,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         val previous = LowLatencyClock.getClock
         LowLatencyClock.setClock(new ManualClock(0L))
         val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 1, 0L, true, function.envVars.asScala.toMap)
+          function, schema, 1, 0L, function.envVars.asScala.toMap)
           .createReader(PythonRealTimeInputPartition(0, input))
           .asInstanceOf[SupportsRealTimeBatchRead]
         try {
@@ -2346,7 +2165,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         val previous = LowLatencyClock.getClock
         LowLatencyClock.setClock(new ManualClock(0L))
         val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 1, 0L, true, function.envVars.asScala.toMap)
+          function, schema, 1, 0L, function.envVars.asScala.toMap)
           .createReader(PythonRealTimeInputPartition(0, input))
           .asInstanceOf[SupportsRealTimeBatchRead]
         try {
@@ -2404,7 +2223,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         val previous = LowLatencyClock.getClock
         LowLatencyClock.setClock(new ManualClock(0L))
         val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 1, 0L, true, function.envVars.asScala.toMap)
+          function, schema, 1, 0L, function.envVars.asScala.toMap)
           .createReader(PythonRealTimeInputPartition(0, input))
           .asInstanceOf[SupportsRealTimeBatchRead]
         try {
@@ -2599,7 +2418,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
               (1 to 2).map { _ =>
                 LowLatencyClock.getClock.asInstanceOf[ManualClock].setTime(0L)
                 val reader = new PythonRealTimePartitionReaderFactory(
-                  function, schema, 1, 0L, true, function.envVars.asScala.toMap)
+                  function, schema, 1, 0L, function.envVars.asScala.toMap)
                   .createReader(PythonRealTimeInputPartition(0, input))
                   .asInstanceOf[SupportsRealTimeBatchRead]
                 val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
@@ -2683,7 +2502,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           try {
             (1 to 2).map { _ =>
               val reader = new PythonRealTimePartitionReaderFactory(
-                function, schema, 1, 0L, true, function.envVars.asScala.toMap)
+                function, schema, 1, 0L, function.envVars.asScala.toMap)
                 .createReader(PythonRealTimeInputPartition(0, input))
                 .asInstanceOf[SupportsRealTimeBatchRead]
               val clock = new ManualClock(1000L) {
@@ -2737,7 +2556,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val rows = spark.sparkContext.parallelize(partitions.zipWithIndex.toSeq, 1)
         .flatMap { case (partition, index) =>
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 1, 0L, true, function.envVars.asScala.toMap)
+            function, schema, 1, 0L, function.envVars.asScala.toMap)
             .createReader(PythonRealTimeInputPartition(index, partition))
             .asInstanceOf[SupportsRealTimeBatchRead]
           val previousClock = LowLatencyClock.getClock
@@ -2784,7 +2603,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       // Only one planned partition runs; the driver retains its unreported peer.
       val position = spark.sparkContext.parallelize(Seq(plan.head), 1).map { partition =>
         val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 1, 0L, true, function.envVars.asScala.toMap)
+          function, schema, 1, 0L, function.envVars.asScala.toMap)
           .createReader(PythonRealTimeInputPartition(0, partition))
           .asInstanceOf[SupportsRealTimeBatchRead]
         val previousClock = LowLatencyClock.getClock
@@ -3026,7 +2845,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
         val positions = spark.sparkContext.parallelize(pairs.toSeq, 1).map { pair =>
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 1, 500000L, true, function.envVars.asScala.toMap)
+            function, schema, 1, 500000L, function.envVars.asScala.toMap)
             .createReader(PythonRealTimeInputPartition(0, pair))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {

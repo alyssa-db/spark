@@ -130,15 +130,13 @@ object PythonSQLMetrics {
         "record-batch IPC message bytes of the largest received real-time batch")
   }
 
-  // RTM-only per-phase timing candidates (feasibility prototype). Declared on the RTM scan via
-  // [[UserDefinedPythonDataSource.createPythonRealTimeMetrics]] ONLY when the detailed-timing flag
-  // (spark.sql.streaming.pythonSource.realTimeMode.detailedTimingEnabled) is on; with the flag off
-  // they are not declared at all. Kept out of shared maps so they never surface as always-zero rows
-  // on non-RTM Python operators. Python reports each as cumulative milliseconds per task; they sum
-  // across tasks like other timers.
+  // RTM-only per-phase timing candidates (feasibility prototype). Declared only on the RTM scan via
+  // [[UserDefinedPythonDataSource.createPythonRealTimeMetrics]], kept out of shared maps so they
+  // never surface as always-zero rows on non-RTM Python operators. Python reports each as
+  // cumulative milliseconds per task; they sum across tasks like other timers.
   // pythonRtmArrowOutputTime reuses the shared serializer collector key `pythonDataWriteTime`,
-  // mapped at the JVM seam. The
-  // phases are not an exact partition of pythonProcessingTime and must not be added together.
+  // mapped at the JVM seam. The phases are not an exact partition of pythonProcessingTime and must
+  // not be added together.
   val pythonRealTimePhaseTimingMetricsDesc: Map[String, String] = {
     Map(
       "pythonRtmSourceReadTime" -> "time reading records from the real-time connector",

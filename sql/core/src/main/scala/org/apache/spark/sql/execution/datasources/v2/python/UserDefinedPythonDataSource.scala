@@ -234,26 +234,18 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
       .map { case (k, v) => new PythonCustomMetric(k, v)}.toArray
   }
 
-  def createPythonRealTimeMetrics(detailedTimingEnabled: Boolean): Array[CustomMetric] = {
-    val base = createPythonMetrics() ++ PythonSQLMetrics.pythonTimingMetricsDesc.map {
-      case (name, desc) => new PythonCustomTimingMetric(name, desc)
+  def createPythonRealTimeMetrics(): Array[CustomMetric] = {
+    createPythonMetrics() ++ PythonSQLMetrics.pythonTimingMetricsDesc.map { case (name, desc) =>
+      new PythonCustomTimingMetric(name, desc)
     }.toArray ++ PythonSQLMetrics.pythonRealTimeBatchSumMetricsDesc.map { case (name, desc) =>
       new PythonCustomSumMetric(name, desc)
     }.toArray ++ PythonSQLMetrics.pythonRealTimeBatchRowsMaxMetricsDesc.map { case (name, desc) =>
       new PythonCustomMaxMetric(name, desc)
     }.toArray ++ PythonSQLMetrics.pythonRealTimeBatchBytesMaxMetricsDesc.map { case (name, desc) =>
       new PythonCustomSizeMaxMetric(name, desc)
+    }.toArray ++ PythonSQLMetrics.pythonRealTimePhaseTimingMetricsDesc.map { case (name, desc) =>
+      new PythonCustomTimingMetric(name, desc)
     }.toArray
-    // Option A: the four phase-timing descriptors are declared ONLY when detailed timing is on.
-    // When off they are omitted entirely (never declared), so nothing surfaces for them in the
-    // metric set or UI -- not even a 0 that would read as an observed duration.
-    if (detailedTimingEnabled) {
-      base ++ PythonSQLMetrics.pythonRealTimePhaseTimingMetricsDesc.map { case (name, desc) =>
-        new PythonCustomTimingMetric(name, desc)
-      }.toArray
-    } else {
-      base
-    }
   }
 
   def createPythonTaskMetrics(taskMetrics: Map[String, Long]): Array[CustomTaskMetric] = {

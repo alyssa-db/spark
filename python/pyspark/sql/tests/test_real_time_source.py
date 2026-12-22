@@ -109,7 +109,6 @@ class RealTimeSourceTests(unittest.TestCase):
         write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
         write_int(1, request)
         write_long(0, request)
-        write_int(1, request)  # F flag: detailed timing ON (rev5 timer semantics)
         write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
         pickleSer._write_with_length(InputPartition(0), request)
         for _ in range(2):
@@ -259,7 +258,6 @@ class RealTimeSourceTests(unittest.TestCase):
         write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
         write_int(cap, request)
         write_long(batch_delay_ns, request)
-        write_int(1, request)  # F flag: detailed timing ON (rev5 timer semantics)
         write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
         pickleSer._write_with_length(InputPartition(0), request)
         for grants in poll_grants:
@@ -395,7 +393,7 @@ class RealTimeSourceTests(unittest.TestCase):
         )
 
     def test_source_read_captures_connector_time_and_excludes_handshake(self):
-        # O1 placement proof: source-read is timed inside pollBatch.records() around poll()/next(),
+        # Placement proof: source-read is timed inside pollBatch.records() around poll()/next(),
         # so a slow connector poll lands in pythonRtmSourceReadTime. With no grant there is no
         # handshake, so permission wait is 0 (the request write/flush are never in source-read).
         import time as real_time
@@ -422,7 +420,6 @@ class RealTimeSourceTests(unittest.TestCase):
             1,
             request,
             io.BytesIO(),
-            True,
         )
         values = WorkerMetrics().to_dict()
         self.assertGreaterEqual(values["pythonRtmSourceReadTime"], 15)  # ~20ms connector poll
@@ -466,7 +463,7 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual(metrics.to_dict()["pythonRtmArrowPreparationTime"], 0)
 
     def test_lazy_warm_skipped_for_native_and_empty_connectors(self):
-        # N3 (deterministic): the cold-start warm fires only on the tuple-conversion path. A
+        # Deterministic: the cold-start warm fires only on the tuple-conversion path. A
         # native-IPC connector (first element is a pa.RecordBatch) and an empty connector never
         # reach that path, so they never warm and never pay the one-time import (pythonInitTime
         # unchanged).
@@ -507,7 +504,7 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertFalse(pdsr._tuple_conversion_warmed, "empty connector must not trigger the warm")
 
     def test_lazy_warm_runs_once_and_is_excluded_from_arrow_prep(self):
-        # N3 (deterministic -- no wall-clock threshold): the warm runs exactly once per process, on
+        # Deterministic (no wall-clock threshold): the warm runs exactly once per process, on
         # the first TIMED tuple conversion, BEFORE the prep clock starts -- so its conversion work
         # is NOT counted in pythonRtmArrowPreparationTime. A fake perf clock advances 1ms/converter
         # call; the warm does 1 convert (untimed) and the real conversion does 3 (timed at cap 3).
@@ -563,7 +560,7 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(metrics.to_dict()["pythonRtmArrowPreparationTime"], 3)
 
     def test_lazy_warm_runs_under_first_poll_not_partition_init(self):
-        # N3: with the warm moved off partition init, the FIRST converter build in a real worker run
+        # With the warm moved off partition init, the FIRST converter build in a real worker run
         # now happens lazily under poll_func (inside _warm_tuple_conversion_once), not at init. This
         # pins the relocated boundary: the import cost lands in first-poll processing, off phases.
         import pyspark.sql.worker.plan_data_source_read as pdsr
@@ -603,7 +600,6 @@ class RealTimeSourceTests(unittest.TestCase):
         write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
         write_int(1, request)
         write_long(0, request)  # batch delay 0 -> exactly one connector poll per response
-        write_int(1, request)  # F flag: detailed timing ON (rev5 timer semantics)
         write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
         pickleSer._write_with_length(InputPartition(0), request)
         write_int(worker.POLL_FUNC_ID, request)
@@ -686,86 +682,68 @@ class RealTimeSourceTests(unittest.TestCase):
             self.close_count += 1
 
     def test_pollbatch_no_explicit_close_on_full_drain(self):
-        # N5 (matches `yield from`): a normal drain ends via StopIteration and must NOT explicitly
-        # close the connector iterator; every record is still yielded. S7 / FM8 (= validator M7):
-        # this holds in BOTH timing modes -- a disabled path that closes on drain (FM8) is caught by
-        # the time_source_read=False case here.
-        for time_source_read in (True, False):
-            with self.subTest(time_source_read=time_source_read):
-                it = self._RecordingCloseIterator([(1,), (2,), (3,)])
-                helper = self._pollbatch_helper(lambda: (it, 7))
-                gen = helper.pollBatch(1000, lambda: 0, time_source_read=time_source_read)
-                self.assertEqual(list(gen), [(1,), (2,), (3,)])
-                self.assertEqual(it.close_count, 0)
-                self.assertEqual(helper.offset, 7)
+        # Matches `yield from`: a normal drain ends via StopIteration and must NOT explicitly
+        # close the connector iterator; every record is still yielded.
+        it = self._RecordingCloseIterator([(1,), (2,), (3,)])
+        helper = self._pollbatch_helper(lambda: (it, 7))
+        gen = helper.pollBatch(1000, lambda: 0)  # deny a second poll -> one response
+        self.assertEqual(list(gen), [(1,), (2,), (3,)])
+        self.assertEqual(it.close_count, 0)
+        self.assertEqual(helper.offset, 7)
 
     def test_pollbatch_no_explicit_close_on_connector_error(self):
-        # N5 (matches `yield from`): a connector error propagates through the connector's own frame;
+        # Matches `yield from`: a connector error propagates through the connector's own frame;
         # pollBatch must NOT close here (so the original error is never masked) -> close_count 0.
-        # S7: the cleanup contract is UNCONDITIONAL in both timing modes.
-        for time_source_read in (True, False):
-            with self.subTest(time_source_read=time_source_read):
-                it = self._RecordingCloseIterator([(1,)], error_after=1)
-                helper = self._pollbatch_helper(lambda: (it, 1))
-                gen = helper.pollBatch(1000, lambda: 0, time_source_read=time_source_read)
-                self.assertEqual(next(gen), (1,))
-                with self.assertRaisesRegex(RuntimeError, "boom"):
-                    next(gen)
-                self.assertEqual(it.close_count, 0)
+        it = self._RecordingCloseIterator([(1,)], error_after=1)
+        helper = self._pollbatch_helper(lambda: (it, 1))
+        gen = helper.pollBatch(1000, lambda: 0)
+        self.assertEqual(next(gen), (1,))
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            next(gen)
+        self.assertEqual(it.close_count, 0)
 
     def test_pollbatch_explicit_close_once_on_early_close(self):
-        # N5 (matches `yield from`): closing the pollBatch generator early (GeneratorExit) closes
-        # the connector iterator exactly once; a second close is an idempotent no-op. S7: the
-        # cleanup is UNCONDITIONAL in both timing modes (detailed timing on and off).
-        for time_source_read in (True, False):
-            with self.subTest(time_source_read=time_source_read):
-                it = self._RecordingCloseIterator([(1,), (2,), (3,)])
-                helper = self._pollbatch_helper(lambda: (it, 1))
-                gen = helper.pollBatch(1000, lambda: 0, time_source_read=time_source_read)
-                self.assertEqual(next(gen), (1,))  # suspend the connector mid-iteration
-                self.assertEqual(it.close_count, 0)
-                gen.close()  # consumer early-close -> one explicit close
-                self.assertEqual(it.close_count, 1)
-                gen.close()  # idempotent: outer already closed, no second close
-                self.assertEqual(it.close_count, 1)
+        # Matches `yield from`: closing the pollBatch generator early (GeneratorExit) closes
+        # the connector iterator exactly once; a second close is an idempotent no-op.
+        it = self._RecordingCloseIterator([(1,), (2,), (3,)])
+        helper = self._pollbatch_helper(lambda: (it, 1))
+        gen = helper.pollBatch(1000, lambda: 0)
+        self.assertEqual(next(gen), (1,))  # suspend the connector mid-iteration
+        self.assertEqual(it.close_count, 0)
+        gen.close()  # consumer early-close -> one explicit close
+        self.assertEqual(it.close_count, 1)
+        gen.close()  # idempotent: outer already closed, no second close
+        self.assertEqual(it.close_count, 1)
 
     def test_pollbatch_early_close_runs_retained_generator_finally(self):
-        # N5: a connector GENERATOR whose reference is RETAINED (so garbage collection cannot be
+        # A connector GENERATOR whose reference is RETAINED (so garbage collection cannot be
         # what runs its finally) must still have its finally run on an early close -- proving that
-        # pollBatch closes it explicitly rather than relying on GC. S7: in BOTH timing modes.
-        for time_source_read in (True, False):
-            with self.subTest(time_source_read=time_source_read):
-                events = []
+        # pollBatch closes it explicitly rather than relying on GC.
+        events = []
 
-                def connector_rows():
-                    try:
-                        yield (1,)
-                        yield (2,)
-                    finally:
-                        events.append("closed")
+        def connector_rows():
+            try:
+                yield (1,)
+                yield (2,)
+            finally:
+                events.append("closed")
 
-                retained = connector_rows()
-                helper = self._pollbatch_helper(lambda: (retained, 1))
-                gen = helper.pollBatch(1000, lambda: 0, time_source_read=time_source_read)
-                self.assertEqual(next(gen), (1,))
-                self.assertEqual(events, [])
-                gen.close()
-                self.assertEqual(events, ["closed"])
-                self.assertIsNotNone(retained)  # keep the reference live through the assertion
+        retained = connector_rows()
+        helper = self._pollbatch_helper(lambda: (retained, 1))
+        gen = helper.pollBatch(1000, lambda: 0)
+        self.assertEqual(next(gen), (1,))
+        self.assertEqual(events, [])
+        gen.close()
+        self.assertEqual(events, ["closed"])
+        self.assertIsNotNone(retained)  # keep the reference live through the assertion
 
     def test_pollbatch_plain_iterator_without_close_is_handled(self):
-        # N5: a connector returning a plain iterator (no close()) must still work and drain fully,
-        # in BOTH timing modes (a disabled-path drain-close regression would still drain here).
-        for time_source_read in (True, False):
-            with self.subTest(time_source_read=time_source_read):
-                helper = self._pollbatch_helper(lambda: (iter([(1,), (2,)]), 3))
-                self.assertEqual(
-                    list(helper.pollBatch(1000, lambda: 0, time_source_read=time_source_read)),
-                    [(1,), (2,)],
-                )
+        # A connector returning a plain iterator (no close()) must still work and drain fully.
+        helper = self._pollbatch_helper(lambda: (iter([(1,), (2,)]), 3))
+        self.assertEqual(list(helper.pollBatch(1000, lambda: 0)), [(1,), (2,)])
 
     def test_init_report_carries_all_four_rtm_phase_keys(self):
-        # N2 end-to-end (Python): the init report, emitted before any poll, must already carry all
+        # End-to-end (Python): the init report, emitted before any poll, must already carry all
         # four RTM phase keys -- including pythonDataWriteTime registered at partition init -- so
         # the JVM's strict readReport contract never hits a missing key for an init or empty report.
         from pyspark.core.files import SparkFiles
@@ -795,7 +773,6 @@ class RealTimeSourceTests(unittest.TestCase):
         write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
         write_int(1, request)
         write_long(0, request)
-        write_int(1, request)  # F flag: detailed timing ON (rev5 timer semantics)
         write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
         pickleSer._write_with_length(InputPartition(0), request)
         write_int(worker.STOP_FUNC_ID, request)
@@ -893,7 +870,7 @@ class RealTimeSourceTests(unittest.TestCase):
     def test_zero_delay_admits_one_complete_poll(self):
         reader = self.Reader([(iter([(1,), (2,), (3,)]), 3)])
         helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
-        rows = list(helper.pollBatch(1000, lambda: 0, True))
+        rows = list(helper.pollBatch(1000, lambda: 0))
         offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,), (3,)])
         self.assertEqual(offset, 3)
@@ -904,7 +881,7 @@ class RealTimeSourceTests(unittest.TestCase):
     def test_unconsumed_response_has_no_completed_offset(self):
         reader = self.Reader([])
         helper = _RealTimePartitionReader(reader, InputPartition(17))
-        rows = helper.pollBatch(100, lambda: self.fail(), True)
+        rows = helper.pollBatch(100, lambda: self.fail())
         rows.close()
         self.assertEqual(reader.calls, [])
         self.assertIsNone(helper.offset)
@@ -917,7 +894,7 @@ class RealTimeSourceTests(unittest.TestCase):
             "pyspark.sql.streaming.real_time_source.time.monotonic",
             side_effect=[0.0, 0.02, 0.02],
         ):
-            rows = helper.pollBatch(1000, lambda: self.fail(), True)
+            rows = helper.pollBatch(1000, lambda: self.fail())
             self.assertEqual(list(rows), [(1,)])
         self.assertEqual(reader.calls, [0.0])
         self.assertEqual(helper.offset, 1)
@@ -929,7 +906,7 @@ class RealTimeSourceTests(unittest.TestCase):
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.020]
         ):
-            rows = list(helper.pollBatch(5, lambda: 0, True))
+            rows = list(helper.pollBatch(5, lambda: 0))
             offset = helper.offset
         self.assertEqual(list(rows), [(1,)])
         self.assertEqual(offset, 1)
@@ -938,7 +915,7 @@ class RealTimeSourceTests(unittest.TestCase):
     def test_completed_null_replaces_start_and_empty_poll_is_valid(self):
         reader = self.Reader([(iter([]), None)])
         helper = _RealTimePartitionReader(reader, InputPartition(17), 0)
-        rows = list(helper.pollBatch(100, lambda: 0, True))
+        rows = list(helper.pollBatch(100, lambda: 0))
         offset = helper.offset
         self.assertEqual(list(rows), [])
         self.assertIsNone(offset)
@@ -951,7 +928,7 @@ class RealTimeSourceTests(unittest.TestCase):
         with patch(
             "pyspark.sql.streaming.real_time_source.time.monotonic", side_effect=[0.0, 0.0, 0.001]
         ):
-            rows = list(helper.pollBatch(1000, lambda: 0, True))
+            rows = list(helper.pollBatch(1000, lambda: 0))
         self.assertEqual(list(rows), [(1,)])
         self.assertEqual(reader.calls, [0.0005])
 
@@ -961,7 +938,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 reader = self.Reader([result])
                 helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
                 with self.assertRaises(TypeError):
-                    list(helper.pollBatch(100, lambda: 0, True))
+                    list(helper.pollBatch(100, lambda: 0))
 
     def test_poll_response_finishes_arrow_before_success_status(self):
         position = {"id": "A", "position": None}
@@ -972,7 +949,7 @@ class RealTimeSourceTests(unittest.TestCase):
         request.seek(0)
         response = io.BytesIO()
         schema = StructType([StructField("id", LongType())])
-        poll_func(helper, DataSource({}), schema, 1, request, response, True)
+        poll_func(helper, DataSource({}), schema, 1, request, response)
         response.seek(0)
         self.assertEqual(read_int(response), worker.POLL_RESULT)
         arrow_data = self._read_arrow_frames(response)
@@ -1001,7 +978,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 with patch(
                     "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=9000.0
                 ):
-                    rows = list(helper.pollBatch(2, authorize, True))
+                    rows = list(helper.pollBatch(2, authorize))
                     offset = helper.offset
                 self.assertEqual(list(rows), [(1,)])
                 self.assertEqual(offset, position)
@@ -1019,7 +996,7 @@ class RealTimeSourceTests(unittest.TestCase):
             return grant
 
         with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
-            rows = list(helper.pollBatch(1000, authorize, True))
+            rows = list(helper.pollBatch(1000, authorize))
             offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,)])
         self.assertIsNone(offset)
@@ -1039,7 +1016,7 @@ class RealTimeSourceTests(unittest.TestCase):
             "pyspark.sql.streaming.real_time_source.time.monotonic",
             side_effect=[0.0, 0.0, 0.002, 0.012, 0.012],
         ):
-            rows = list(helper.pollBatch(10, authorize, True))
+            rows = list(helper.pollBatch(10, authorize))
             offset = helper.offset
         self.assertEqual(list(rows), [(1,), (2,)])
         self.assertEqual(offset, 2)
@@ -1061,7 +1038,7 @@ class RealTimeSourceTests(unittest.TestCase):
                     "pyspark.sql.streaming.real_time_source.time.monotonic",
                     side_effect=[0.0, 0.0, last_time],
                 ):
-                    rows = list(helper.pollBatch(1000, authorize, True))
+                    rows = list(helper.pollBatch(1000, authorize))
                     offset = helper.offset
                 self.assertEqual(list(rows), [(1,)])
                 self.assertEqual(offset, 1)
@@ -1077,7 +1054,7 @@ class RealTimeSourceTests(unittest.TestCase):
         response = io.BytesIO()
         schema = StructType([StructField("id", LongType())])
         with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
-            poll_func(helper, DataSource({}), schema, 2, request, response, True)
+            poll_func(helper, DataSource({}), schema, 2, request, response)
         response.seek(0)
         self.assertEqual(read_int(response), worker.POLL_RESULT)
         permissions = []
@@ -1153,7 +1130,7 @@ class RealTimeSourceTests(unittest.TestCase):
         request.seek(0)
         schema = StructType([StructField("id", LongType())])
         with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
-            poll_func(helper, DataSource({}), schema, 4, request, response, True)
+            poll_func(helper, DataSource({}), schema, 4, request, response)
         response.seek(0)
         self.assertEqual(read_int(response), worker.POLL_RESULT)
         arrow_data = self._read_arrow_frames(response)
@@ -1211,7 +1188,7 @@ class RealTimeSourceTests(unittest.TestCase):
                         "pyspark.sql.streaming.real_time_source.time.monotonic",
                         side_effect=lambda: clock[0],
                     ):
-                        poll_func(helper, DataSource({}), schema, 10000, request, response, True)
+                        poll_func(helper, DataSource({}), schema, 10000, request, response)
                     response.seek(0)
                     self.assertEqual(read_int(response), worker.POLL_RESULT)
                     permissions = []
@@ -1308,7 +1285,7 @@ class RealTimeSourceTests(unittest.TestCase):
                     with patch(
                         "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
                     ):
-                        poll_func(helper, DataSource({}), schema, 10000, request, response, True)
+                        poll_func(helper, DataSource({}), schema, 10000, request, response)
                     response.seek(0)
                     self.assertEqual(read_int(response), worker.POLL_RESULT)
                     permissions = []
@@ -1366,9 +1343,7 @@ class RealTimeSourceTests(unittest.TestCase):
                     with patch(
                         "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
                     ):
-                        poll_func(
-                            helper, DataSource({}), StructType([]), 2, request, response, True
-                        )
+                        poll_func(helper, DataSource({}), StructType([]), 2, request, response)
                     response.seek(0)
                     self.assertEqual(read_int(response), worker.POLL_RESULT)
                     permissions = []
@@ -1417,7 +1392,6 @@ class RealTimeSourceTests(unittest.TestCase):
                             2,
                             request,
                             response,
-                            True,
                         )
                 self.assertIn("schema", str(error.exception).lower())
                 self.assertIsNone(helper.offset)
@@ -1451,7 +1425,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 request.seek(0)
                 schema = StructType([StructField("id", LongType())])
                 with self.assertRaises(Exception):
-                    poll_func(helper, DataSource({}), schema, 1, request, response, True)
+                    poll_func(helper, DataSource({}), schema, 1, request, response)
                 response.seek(0)
                 self.assertEqual(read_int(response), worker.POLL_RESULT)
                 while response.tell() < len(response.getvalue()):
@@ -1474,7 +1448,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 request = io.BytesIO()
                 write_long(1000, request)
                 request.seek(0)
-                poll_func(helper, DataSource({}), schema, 2, request, response, True)
+                poll_func(helper, DataSource({}), schema, 2, request, response)
                 response.seek(0)
                 self.assertEqual(read_int(response), worker.POLL_RESULT)
                 arrow_data = self._read_arrow_frames(response)
@@ -1514,7 +1488,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 request = io.BytesIO()
                 write_long(1000, request)
                 request.seek(0)
-                poll_func(helper, DataSource({}), StructType([]), 1024, request, response, True)
+                poll_func(helper, DataSource({}), StructType([]), 1024, request, response)
                 response.flush()
                 self.assertLessEqual(output.writes, len(expected) + 2)
                 result = io.BytesIO(output.getvalue())
@@ -1539,7 +1513,7 @@ class RealTimeSourceTests(unittest.TestCase):
         write_long(1000, request)
         request.seek(0)
         response = io.BytesIO()
-        poll_func(helper, DataSource({}), StructType([]), 2, request, response, True)
+        poll_func(helper, DataSource({}), StructType([]), 2, request, response)
         response.seek(0)
         self.assertEqual(read_int(response), worker.POLL_RESULT)
         arrow_data = self._read_arrow_frames(response)
@@ -1585,7 +1559,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 with patch(
                     "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
                 ):
-                    actual = list(helper.pollBatch(1000, authorize, True))
+                    actual = list(helper.pollBatch(1000, authorize))
                 expected = first + [second]
                 self.assertEqual(len(actual), len(expected))
                 for result, original in zip(actual, expected):
@@ -1607,7 +1581,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 request, response = io.BytesIO(), io.BytesIO()
                 write_long(1000, request)
                 request.seek(0)
-                poll_func(helper, DataSource({}), schema, 1, request, response, True)
+                poll_func(helper, DataSource({}), schema, 1, request, response)
                 response.seek(0)
                 self.assertEqual(read_int(response), worker.POLL_RESULT)
                 arrow_data = self._read_arrow_frames(response)
@@ -2116,7 +2090,7 @@ class RealTimeSourceTests(unittest.TestCase):
                     )
 
 
-# --- review-8 P1-1: RTM phase-boundary injection matrix ------------------------------------------
+# --- RTM phase-boundary injection matrix -------------------------------------------------------
 # These helpers drive the REAL executor main() with a fake perf clock that advances at exactly ONE
 # protocol operation per scenario, so every injected millisecond must land in precisely the intended
 # phase timer (or in none). They are defined at MODULE level on purpose: pickleSer serializes a
@@ -2145,9 +2119,8 @@ def _pbm_stack_names():
 
 
 class _PhaseBoundaryReader(DataSourceStreamReader, SupportsRealTimeMode):
-    def __init__(self, fixture, rows=2):
+    def __init__(self, fixture):
         self.fixture = fixture
-        self.rows = rows
 
     def initialOffset(self):
         return {"0": 0}
@@ -2173,10 +2146,8 @@ class _PhaseBoundaryReader(DataSourceStreamReader, SupportsRealTimeMode):
 
             return native_batch(), self.n
 
-        row_count = self.rows
-
         def tuple_rows():
-            for i in range(row_count):
+            for i in range(2):
                 _pbm_adv("next", 1)
                 yield () if fixture == "zerocol" else (i,)
 
@@ -2184,28 +2155,26 @@ class _PhaseBoundaryReader(DataSourceStreamReader, SupportsRealTimeMode):
 
 
 class _PhaseBoundarySource(DataSource):
-    def __init__(self, options, fixture="tuples", rows=2):
+    def __init__(self, options, fixture="tuples"):
         super().__init__(options)
         self._fixture = fixture
-        self._rows = rows
 
     def streamReader(self, schema):
-        return _PhaseBoundaryReader(self._fixture, self._rows)
+        return _PhaseBoundaryReader(self._fixture)
 
 
 class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
-    """Operation-isolated fake-clock proof of the four RTM phase-timer boundaries (review-8 P1-1).
+    """Operation-isolated fake-clock proof of the four RTM phase-timer boundaries.
 
     For each (fixture, scenario) the fake perf clock advances only at the named protocol operation,
     so a nonzero phase timer proves that operation is attributed to that phase. This is the
-    real-main injection matrix the reviewer asked for; a slow-poll wall-clock test is NOT a
-    substitute.
+    real-main injection matrix; a slow-poll wall-clock test is NOT a substitute.
 
     Boundaries proven: poll()/next() -> source-read; the grant read alone -> permission (the request
     write and request flush of the handshake land in NO phase timer, excluded by placement); tuple
     conversion -> arrow-prep; serializer writes and per-batch flush -> arrow-output. Known limit
     pinned here: a zero-column fixture's empty-row batches are built outside the timed converter, so
-    `convert` contributes nothing to arrow-prep (P2-3).
+    `convert` contributes nothing to arrow-prep.
     """
 
     _RESPONSES = 3
@@ -2313,7 +2282,7 @@ class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
                 _pbm_adv("grantread", 10)
             return self.stream.read(n)
 
-    def _run(self, fixture, scenario, detailed_timing=True):
+    def _run(self, fixture, scenario, reset=True):
         from pyspark.core.files import SparkFiles
         from pyspark.sql.worker import plan_data_source_read as pdsr
         from pyspark.taskcontext import TaskContext
@@ -2324,8 +2293,11 @@ class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
         _pbm_injections[0] = 0
         # Reset the once-per-process lazy warm flag so each cell exercises the same warm behavior
         # (the warm runs on the first timed tuple conversion, untimed; it never adds to a phase).
-        pdsr._tuple_conversion_warmed = False
-        WorkerMetrics().reset()
+        # reset=False leaves the warm flag and the metrics singleton alone, so main()'s own
+        # executor-start reset is the only thing isolating runs (the no-leak property).
+        if reset:
+            pdsr._tuple_conversion_warmed = False
+            WorkerMetrics().reset()
         grants = fixture in ("tuples", "zerocol")
         if fixture == "zerocol":
             schema = StructType([])
@@ -2353,7 +2325,6 @@ class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
         write_with_length(schema.json().encode(), request)
         write_int(1, request)  # cap 1: one Arrow batch per record
         write_long(10_000_000_000 if grants else 0, request)
-        write_int(1 if detailed_timing else 0, request)  # F flag int, after batch delay
         write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
         pickleSer._write_with_length(InputPartition(0), request)
         for _ in range(self._RESPONSES):
@@ -2376,14 +2347,6 @@ class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
 
             return wrapped
 
-        # Count every production perf_counter_ns call (while still returning the fake clock), so a
-        # disabled run can assert it makes no per-row/phase clock reads beyond the baseline.
-        clock_calls = [0]
-
-        def fake_perf():
-            clock_calls[0] += 1
-            return _pbm_fake_ns[0]
-
         old_root, old_path, old_context = (
             SparkFiles._root_directory,
             sys.path[:],
@@ -2392,7 +2355,7 @@ class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
         try:
             with (
                 patch.object(worker, "_WORKER_ROLE", "executor"),
-                patch("time.perf_counter_ns", fake_perf),
+                patch("time.perf_counter_ns", lambda: _pbm_fake_ns[0]),
                 patch("time.time_ns", lambda: 1_700_000_000_000_000_000),
                 patch.object(
                     pdsr.LocalDataToArrowConversion,
@@ -2407,14 +2370,13 @@ class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
             TaskContext._setTaskContext(old_context)
 
         reported = WorkerMetrics().to_dict()
+        self._last_report = reported
         nonzero = {short for short, key in self._RTM_PHASES.items() if reported.get(key, 0) > 0}
         processing = reported.get("pythonExecutionDurationMs", 0)
-        self._last_reported = reported
-        self._last_clock_calls = clock_calls[0]
         return nonzero, processing, _pbm_injections[0]
 
     # Cells where the scenario's operation legitimately does NOT occur for that fixture, so zero
-    # injections is expected (N4 explicit exemptions). Everywhere else the operation MUST fire at
+    # injections is expected (explicit exemptions). Everywhere else the operation MUST fire at
     # least once -- otherwise a phase-set assertion could pass vacuously because the op never ran.
     # "none" never matches any scenario. native/empty request no grants (no second poll) and empty
     # yields no rows/batches; native and empty/zerocol never run the timed tuple converter.
@@ -2445,7 +2407,7 @@ class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
                         expected,
                         f"{fixture}/{scenario}: nonzero RTM phases {nonzero} != {expected}",
                     )
-                    # N4: the operation must actually have fired (not vacuously absent), except
+                    # The operation must actually have fired (not vacuously absent), except
                     # where this fixture legitimately never performs it.
                     if scenario in exempt:
                         self.assertEqual(
@@ -2475,188 +2437,46 @@ class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
         grant_nonzero, _, _ = self._run("tuples", "grantread")
         self.assertEqual(grant_nonzero, {"permission"}, "grant read alone -> permission")
 
-    # The four phase keys as they appear in the worker report (pythonDataWriteTime backs
-    # pythonRtmArrowOutputTime at the JVM seam).
-    _PHASE_REPORT_KEYS = (
-        "pythonRtmSourceReadTime",
-        "pythonRtmArrowPreparationTime",
-        "pythonRtmPollPermissionWaitTime",
-        "pythonDataWriteTime",
-    )
+    def test_phase_metrics_present_in_every_reused_main_run(self):
+        # Reuse: driving the executor main() repeatedly in one process (a reused Python worker)
+        # must report all four RTM phase keys on every run, each timed fresh -- none dropped and
+        # none carried stale from the previous task. Uses _run with the harness reset on.
+        phase_keys = set(self._RTM_PHASES.values())
+        for run in range(3):
+            self._run("tuples", "next")
+            reported = self._last_report
+            present = {k for k in phase_keys if k in reported}
+            self.assertEqual(
+                present, phase_keys, f"run {run} missing phase keys: {phase_keys - present}"
+            )
+            self.assertGreater(
+                reported["pythonRtmSourceReadTime"], 0, f"run {run} source-read must be timed"
+            )
 
-    def test_disabled_flag_collects_no_phase_metrics_and_fewer_clock_reads(self):
-        # F default-off: with the flag int 0, the worker collects NONE of the four phase metrics --
-        # no key appears in any report slot -- while the broad processing timer is still reported
-        # and the executor still runs. The enabled run is the negative control (four keys present).
-        # It also makes fewer perf_counter_ns calls (no per-phase clock reads).
-        for fixture in ("tuples", "native", "zerocol", "empty"):
-            with self.subTest(fixture=fixture):
-                self._run(fixture, "none", detailed_timing=False)
-                off_reported, off_clocks = self._last_reported, self._last_clock_calls
-                self._run(fixture, "none", detailed_timing=True)
-                on_reported, on_clocks = self._last_reported, self._last_clock_calls
-                for key in self._PHASE_REPORT_KEYS:
-                    self.assertNotIn(key, off_reported, f"{fixture}: disabled must omit {key}")
-                    self.assertIn(key, on_reported, f"{fixture}: enabled must report {key}")
-                # Broad processing timer is unaffected by the flag.
-                self.assertIn("pythonExecutionDurationMs", off_reported)
-                self.assertIn("pythonExecutionDurationMs", on_reported)
-                # Disabled never reads the clock more than enabled; for the tuple path it reads
-                # strictly fewer (the per-poll/next/conversion/grant phase reads are gone).
-                self.assertLessEqual(off_clocks, on_clocks)
-                if fixture == "tuples":
-                    self.assertLess(
-                        off_clocks, on_clocks, "disabled tuple path must skip phase clock reads"
-                    )
-
-    def test_flag_value_does_not_leak_across_main_runs_in_one_process(self):
-        # S6: driving main() repeatedly in one process with on, off, on must give each run exactly
-        # the keys its own flag dictates -- an enabled run never leaves phase keys for a later off
-        # run, and a disabled run never suppresses a later enabled run.
-        for detailed_timing in (True, False, True):
-            self._run("tuples", "none", detailed_timing=detailed_timing)
-            reported = self._last_reported
-            for key in self._PHASE_REPORT_KEYS:
-                if detailed_timing:
-                    self.assertIn(key, reported, f"enabled run missing {key}")
-                else:
-                    self.assertNotIn(key, reported, f"disabled run leaked {key}")
-
-    def _build_exec_request(self, rows, responses, grants, detailed):
-        # One executor request for a tuple source yielding `rows` rows per poll, `responses` polls,
-        # and `grants` admitted extra polls per response; detailed timing on/off via the wire int.
-        request = io.BytesIO()
-        version = f"{sys.version_info.major}.{sys.version_info.minor}"
-        write_with_length(version.encode(), request)
-        context = dict(
-            stageId=0,
-            partitionId=0,
-            attemptNumber=0,
-            taskAttemptId=0,
-            cpus=1,
-            resources={},
-            localProperties={},
+    def test_phase_metrics_do_not_leak_across_main_runs_without_harness_reset(self):
+        # No-leak: drive main() three times in ONE process WITHOUT the harness resetting the
+        # metrics singleton or the warm flag between runs (reset=False), so main()'s OWN
+        # executor-start reset is the only thing isolating runs. Each run must report the same
+        # cumulative phase values; if that reset were removed, the later runs would accumulate.
+        phase_keys = set(self._RTM_PHASES.values())
+        self._run("tuples", "next")  # a clean baseline, harness reset on
+        baseline = {k: self._last_report[k] for k in phase_keys}
+        self.assertGreater(
+            baseline["pythonRtmSourceReadTime"], 0, "baseline source-read must be timed"
         )
-        write_with_length(json.dumps(context).encode(), request)
-        write_with_length(b"", request)
-        write_int(0, request)
-        request.write(b"\x00")
-        write_int(0, request)
-        pickleSer._write_with_length(_PhaseBoundarySource({}, "tuples", rows), request)
-        write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
-        write_int(max(rows, 1), request)  # cap: one Arrow batch per poll
-        write_long(10_000_000_000 if grants else 0, request)
-        write_int(1 if detailed else 0, request)  # F flag int, after batch delay
-        write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
-        pickleSer._write_with_length(InputPartition(0), request)
-        for _ in range(responses):
-            write_int(worker.POLL_FUNC_ID, request)
-            write_long(1000, request)
-            for _ in range(grants):
-                write_long(1000, request)  # admit another connector poll
-            if grants:
-                write_long(0, request)  # then deny
-        write_int(worker.STOP_FUNC_ID, request)
-        write_int(SpecialLengths.END_OF_STREAM, request)
-        return request.getvalue()
-
-    def _off_run(self, rows, responses, grants):
-        # Drive the REAL executor main() with detailed timing OFF, counting every production
-        # perf_counter_ns call. Returns (clock_count, phase_keys_in_last_report, warmed_flag).
-        from pyspark.core.files import SparkFiles
-        from pyspark.sql.worker import plan_data_source_read as pdsr
-        from pyspark.taskcontext import TaskContext
-        from pyspark.worker_metrics import WorkerMetrics
-
-        _pbm_scenario[0] = None
-        pdsr._tuple_conversion_warmed = False
-        WorkerMetrics().reset()
-        payload = self._build_exec_request(rows, responses, grants, detailed=False)
-        clock_calls = [0]
-
-        def fake_perf():
-            clock_calls[0] += 1
-            return 0
-
-        old_root, old_path, old_context = (
-            SparkFiles._root_directory,
-            sys.path[:],
-            TaskContext.get(),
-        )
-        try:
-            with (
-                patch.object(worker, "_WORKER_ROLE", "executor"),
-                patch("time.perf_counter_ns", fake_perf),
-                patch("time.time_ns", lambda: 1_700_000_000_000_000_000),
-            ):
-                worker.main(io.BytesIO(payload), io.BytesIO())
-        finally:
-            SparkFiles._root_directory = old_root
-            sys.path[:] = old_path
-            TaskContext._setTaskContext(old_context)
-        reported = WorkerMetrics().to_dict()
-        phase_keys = {k for k in self._PHASE_REPORT_KEYS if k in reported}
-        return clock_calls[0], phase_keys, pdsr._tuple_conversion_warmed
-
-    def _drive_main_once_no_reset(self, detailed):
-        # Drive main() once WITHOUT resetting the metrics singleton or the warm flag first, so
-        # main()'s own executor-start reset is the only thing isolating runs (what FM3 removes).
-        from pyspark.core.files import SparkFiles
-        from pyspark.taskcontext import TaskContext
-        from pyspark.worker_metrics import WorkerMetrics
-
-        _pbm_scenario[0] = None
-        payload = self._build_exec_request(rows=2, responses=1, grants=0, detailed=detailed)
-        old_root, old_path, old_context = (
-            SparkFiles._root_directory,
-            sys.path[:],
-            TaskContext.get(),
-        )
-        try:
-            with (
-                patch.object(worker, "_WORKER_ROLE", "executor"),
-                patch("time.time_ns", lambda: 1_700_000_000_000_000_000),
-            ):
-                worker.main(io.BytesIO(payload), io.BytesIO())
-        finally:
-            SparkFiles._root_directory = old_root
-            sys.path[:] = old_path
-            TaskContext._setTaskContext(old_context)
-        reported = WorkerMetrics().to_dict()
-        return {k for k in self._PHASE_REPORT_KEYS if k in reported}
-
-    def test_disabled_clock_count_invariant_across_rows_and_grants(self):
-        # R-F1 / FM1 / FM5 (= validator M6 permission-wait clocks off): with detailed timing OFF the
-        # per-response perf_counter_ns count must NOT grow with rows, extra polls or grants. Only
-        # the broad pythonExecutionDurationMs timer reads the clock (twice/response). A surviving
-        # per-record source clock (FM1) or a timed grant read (FM5) scales the count, so we require
-        # exact invariance -- not merely off <= on.
-        base, _, _ = self._off_run(rows=1, responses=1, grants=0)
-        more_rows, _, _ = self._off_run(rows=50, responses=1, grants=0)
-        more_grants, _, _ = self._off_run(rows=1, responses=1, grants=3)
-        self.assertEqual(
-            more_rows, base, "disabled per-record source clock detected (rows changed)"
-        )
-        self.assertEqual(more_grants, base, "disabled grant clock detected (grants changed count)")
-        self.assertEqual(base, 2, "off response should read the clock only for the broad timer")
-
-    def test_disabled_tuple_run_never_warms_up(self):
-        # R-F1 / FM4: the tuple warm-up must NOT run when detailed timing is off.
-        _, _, warmed = self._off_run(rows=2, responses=1, grants=0)
-        self.assertFalse(warmed, "warm-up ran on the disabled path")
-
-    def test_flag_does_not_leak_across_main_runs_without_harness_reset(self):
-        # R-F1 / FM3: drive main() on, off, on in ONE process WITHOUT the harness resetting the
-        # metrics singleton or warm flag between runs, so main()'s OWN executor-start reset is what
-        # must isolate runs. Remove that reset (FM3) and the on run's phase keys persist into the
-        # off run's report -- this catches it; the earlier reuse test (which resets) cannot.
-        phase = set(self._PHASE_REPORT_KEYS)
-        on1 = self._drive_main_once_no_reset(detailed=True)
-        off = self._drive_main_once_no_reset(detailed=False)
-        on2 = self._drive_main_once_no_reset(detailed=True)
-        self.assertTrue(phase.issubset(on1), "first enabled run missing phase keys")
-        self.assertEqual(off & phase, set(), "off run leaked phase keys (main() reset removed?)")
-        self.assertTrue(phase.issubset(on2), "second enabled run missing phase keys")
+        for run in range(2):
+            self._run("tuples", "next", reset=False)
+            reported = self._last_report
+            present = {k for k in phase_keys if k in reported}
+            self.assertEqual(
+                present, phase_keys, f"run {run} missing phase keys after a no-reset run"
+            )
+            for key in phase_keys:
+                self.assertEqual(
+                    reported[key],
+                    baseline[key],
+                    f"run {run} phase {key} leaked across main() runs (main() reset removed?)",
+                )
 
 
 if __name__ == "__main__":

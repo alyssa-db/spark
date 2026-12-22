@@ -37,9 +37,6 @@ private[sql] class PythonRealTimePartitionReaderFactory(
     schema: StructType,
     maxRecords: Int,
     batchDelayNs: Long,
-    // Exposed as a val so a test can observe the value captured at stream construction (S5/H4):
-    // the reader factory must carry the flag read once at query start, never a later conf value.
-    val detailedTimingEnabled: Boolean,
     workerEnvVars: Map[String, String]) extends PartitionReaderFactory {
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     val input = partition.asInstanceOf[PythonRealTimeInputPartition]
@@ -47,7 +44,7 @@ private[sql] class PythonRealTimePartitionReaderFactory(
       override val partitionIndex: Int = input.index
       private val runner = new PythonRealTimeSourceRunner(
         function, schema, maxRecords, input.pickledPartition, input.index, None,
-        workerEnvVars, batchDelayNs, detailedTimingEnabled)
+        workerEnvVars, batchDelayNs)
       private var row: InternalRow = _
       try {
         runner.init()

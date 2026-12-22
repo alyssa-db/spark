@@ -66,8 +66,8 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
            |"pythonRtmPollPermissionWaitTime":0}""".stripMargin, data)
       new DataInputStream(new ByteArrayInputStream(output.toByteArray))
     }
-    val metrics = new PythonRealTimeMetrics(100L, 19L, true)
-    val other = new PythonRealTimeMetrics(100L, 31L, true)
+    val metrics = new PythonRealTimeMetrics(100L, 19L)
+    val other = new PythonRealTimeMetrics(100L, 31L)
     // Increasing rows (3 -> 5) and bytes (11 -> 17) prove a running max, not first-value-wins.
     metrics.addReceivedBatch(3L, 11L)
     metrics.addReceivedBatch(5L, 17L)
@@ -104,12 +104,12 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     assert(other.snapshot("pythonRtmBatchesReceived") == 0L)
     assert(other.snapshot("pythonRtmResponsesCompleted") == 0L)
     assert(other.snapshot("pythonRtmBatchBytesMax") == 0L)
-    val reused = new PythonRealTimeMetrics(120L, 0L, true)
+    val reused = new PythonRealTimeMetrics(120L, 0L)
     reused.readReport(report(0L, 140L))
     assert(reused.snapshot("pythonBootTime") == 0L)
     assert(reused.snapshot("pythonInitTime") == 10L)
     // An empty (no-batch) response still counts once via countResponse.
-    val emptyResp = new PythonRealTimeMetrics(0L, 0L, true)
+    val emptyResp = new PythonRealTimeMetrics(0L, 0L)
     emptyResp.countResponse()
     emptyResp.readReport(report(0L, 0L))
     assert(emptyResp.snapshot("pythonRtmResponsesCompleted") == 1L)
@@ -147,7 +147,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
   test("readReport maps four distinct RTM phase keys; arrow-output only via pythonDataWriteTime") {
     // Four DISTINCT values so a swapped key cannot pass by coincidence. Arrow-output is carried by
     // the serializer's shared key pythonDataWriteTime, mapped to the RTM name at the seam.
-    val m = new PythonRealTimeMetrics(100L, 0L, true)
+    val m = new PythonRealTimeMetrics(100L, 0L)
     m.readReport(phaseReport(
       "pythonRtmSourceReadTime" -> 11L, "pythonRtmArrowPreparationTime" -> 22L,
       "pythonDataWriteTime" -> 33L, "pythonRtmPollPermissionWaitTime" -> 44L))
@@ -165,7 +165,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
       val remaining = full.filterNot(_._1 == missing)
       withClue(s"missing $missing: ") {
         intercept[NoSuchElementException] {
-          new PythonRealTimeMetrics(100L, 0L, true).readReport(phaseReport(remaining: _*))
+          new PythonRealTimeMetrics(100L, 0L).readReport(phaseReport(remaining: _*))
         }
       }
     }
@@ -178,29 +178,9 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
         renameKey("pythonDataWriteTime", "pythonRtmArrowOutputTime"),
         renameKey("pythonRtmSourceReadTime", "pythonRtmSourceTime"))) {
       intercept[NoSuchElementException] {
-        new PythonRealTimeMetrics(100L, 0L, true).readReport(phaseReport(renamed: _*))
+        new PythonRealTimeMetrics(100L, 0L).readReport(phaseReport(renamed: _*))
       }
     }
-  }
-
-  test("disabled detailed timing: readReport requires no phase key and the snapshot omits them") {
-    // F default-off (option A): a disabled worker emits no phase key, so a metrics object built
-    // detailedTimingEnabled=false must read a report WITHOUT any phase key (a strict read of the
-    // four would throw and must not be attempted) and expose no phase entry in its snapshot. The
-    // broad timers and the counters/bytes are unaffected -- equal to C.
-    val m = new PythonRealTimeMetrics(100L, 19L, false)
-    m.addReceivedBatch(3L, 11L)
-    m.countResponse()
-    m.readReport(phaseReport())  // base timestamp/exec keys only, as a disabled worker sends
-    val snap = m.snapshot
-    for (k <- rtmPhaseWireKeys :+ "pythonRtmArrowOutputTime") {
-      assert(!snap.contains(k), s"disabled snapshot must omit $k")
-    }
-    assert(snap("pythonProcessingTime") == 0L)
-    assert(snap("pythonRtmBatchesReceived") == 1L)
-    assert(snap("pythonRtmBatchRowsReceived") == 3L)
-    assert(snap("pythonDataReceived") == 11L)
-    assert(snap("pythonDataSent") == 19L)
   }
 
   test("RTM phase timers sum across tasks, not peak") {
@@ -338,7 +318,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
       var grants = 0
       val input = new DataInputStream(new ByteArrayInputStream(output.toByteArray))
       val frames = new PythonRealTimeArrowInput(input, () => grants += 1)
-      val metrics = new PythonRealTimeMetrics(0L, 0L, true)
+      val metrics = new PythonRealTimeMetrics(0L, 0L)
       val rows = IncrementalArrowRows(frames, allocator, schema, metrics.addReceivedBatch)
       try {
         assert(Iterator.continually(rows.nextRow()).takeWhile(_.nonEmpty)

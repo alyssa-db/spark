@@ -4756,21 +4756,6 @@ object SQLConf {
         "The batch delay must be nonnegative and representable in nanoseconds")
       .createWithDefaultString("10ms")
 
-  val PYTHON_SOURCE_REAL_TIME_MODE_DETAILED_TIMING_ENABLED =
-    buildConf("spark.sql.streaming.pythonSource.realTimeMode.detailedTimingEnabled")
-      .internal()
-      .doc("Whether to collect the four per-phase timing metrics of the Python real-time-mode " +
-        "reader: source read, Arrow preparation, Arrow serialize/write/flush, and poll-" +
-        "permission wait. When false (the default) these four metrics are not collected: the " +
-        "reader skips " +
-        "their clock reads and the one-time conversion warm-up, the worker omits them from its " +
-        "report, and the scan declares no descriptor for them. Counters, byte totals and the " +
-        "broad boot/init/total/processing timers are unaffected. Captured at query startup; " +
-        "restart the query to change it.")
-      .version("4.5.0")
-      .booleanConf
-      .createWithDefault(false)
-
   val STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK = buildConf(
     "spark.sql.streaming.realTimeMode.allowlistCheck")
     .doc("Whether to check all operators, sinks used in real-time mode are in the allowlist.")

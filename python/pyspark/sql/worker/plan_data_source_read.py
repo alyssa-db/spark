@@ -52,7 +52,7 @@ from pyspark.worker_util import (
     utf8_deserializer,
 )
 
-# N3 lazy cold-start warm-up: run the tuple->Arrow conversion path once per worker process to pay
+# Lazy cold-start warm-up: run the tuple->Arrow conversion path once per worker process to pay
 # its one-time first-use import (pandas/numpy) up front. This fires only on the first TIMED tuple
 # conversion (RTM phase instrumentation), just BEFORE the prep clock starts, so the import lands in
 # the first poll's overall processing time but OUTSIDE pythonRtmArrowPreparationTime. Native-IPC and
@@ -151,12 +151,12 @@ def records_to_arrow_batches(
     def batched(iterator: Iterator, n: int) -> Iterator:
         return iter(functools.partial(lambda it: list(islice(it, n)), iterator), [])
 
-    # O3: when a timer is supplied (RTM phase instrumentation only), bracket the tuple-to-Arrow
+    # When a timer is supplied (RTM phase instrumentation only), bracket the tuple-to-Arrow
     # conversion below with a local clock -- NOT the `batched` source pull, which is timed as
     # source-read upstream. The non-RTM path passes None and pays only one boolean check per batch
     # (no per-batch context manager); the accumulated total is published once in the finally.
     timed = arrow_prep_timer is not None
-    # N3: on the first TIMED tuple conversion in this process, pay the one-time import now -- before
+    # On the first TIMED tuple conversion in this process, pay the one-time import now -- before
     # the prep clock starts below -- so it is excluded from pythonRtmArrowPreparationTime. Only the
     # tuple path reaches here (native IPC returned above), so native/empty connectors never warm.
     if timed:
