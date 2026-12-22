@@ -234,6 +234,20 @@ case class UserDefinedPythonDataSource(dataSourceCls: PythonFunction) {
       .map { case (k, v) => new PythonCustomMetric(k, v)}.toArray
   }
 
+  def createPythonRealTimeMetrics(): Array[CustomMetric] = {
+    createPythonMetrics() ++ PythonSQLMetrics.pythonTimingMetricsDesc.map { case (name, desc) =>
+      new PythonCustomTimingMetric(name, desc)
+    }.toArray ++ PythonSQLMetrics.pythonRealTimeBatchSumMetricsDesc.map { case (name, desc) =>
+      new PythonCustomSumMetric(name, desc)
+    }.toArray ++ PythonSQLMetrics.pythonRealTimeBatchRowsMaxMetricsDesc.map { case (name, desc) =>
+      new PythonCustomMaxMetric(name, desc)
+    }.toArray ++ PythonSQLMetrics.pythonRealTimeBatchBytesMaxMetricsDesc.map { case (name, desc) =>
+      new PythonCustomSizeMaxMetric(name, desc)
+    }.toArray ++ PythonSQLMetrics.pythonRealTimePhaseTimingMetricsDesc.map { case (name, desc) =>
+      new PythonCustomTimingMetric(name, desc)
+    }.toArray
+  }
+
   def createPythonTaskMetrics(taskMetrics: Map[String, Long]): Array[CustomTaskMetric] = {
     taskMetrics.map { case (k, v) => new PythonCustomTaskMetric(k, v)}.toArray
   }

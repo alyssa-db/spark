@@ -21,6 +21,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.metric.CustomMetric
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
+import org.apache.spark.sql.execution.python.streaming.PythonStreamingSourceRunner
 import org.apache.spark.sql.internal.connector.SupportsMetadata
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
@@ -37,12 +38,15 @@ class PythonScan(
     // leak across scans that share the same `PythonDataSourceV2` (see `PythonScanBuilder`).
     readInfo: Option[PythonDataSourceReadInfo] = None
 ) extends Scan with SupportsMetadata {
+  private var streamingRunner: Option[PythonStreamingSourceRunner] = None
+
   override def toBatch: Batch = new PythonBatch(ds, shortName, outputSchema, options, readInfo)
 
   override def toMicroBatchStream(checkpointLocation: String): MicroBatchStream = {
     val runner = PythonMicroBatchStream.createPythonStreamingSourceRunner(
       ds, shortName, outputSchema, options)
     runner.init()
+    streamingRunner = Some(runner)
 
     val supportedFeatures = runner.checkSupportedFeatures()
 
@@ -72,8 +76,10 @@ class PythonScan(
 
   override def readSchema(): StructType = outputSchema
 
-  override def supportedCustomMetrics(): Array[CustomMetric] =
-    ds.source.createPythonMetrics()
+  override def supportedCustomMetrics(): Array[CustomMetric] = {
+    if (streamingRunner.exists(_.isRealTimeMode)) ds.source.createPythonRealTimeMetrics()
+    else ds.source.createPythonMetrics()
+  }
 
   override def columnarSupportMode(): Scan.ColumnarSupportMode =
     Scan.ColumnarSupportMode.UNSUPPORTED

@@ -59,7 +59,7 @@ from pyspark.util import (
     with_faulthandler,
 )
 from pyspark.worker_message import UDTFInfo, WorkerInitInfo
-from pyspark.worker_metrics import WorkerMetrics
+from pyspark.worker_metrics import WorkerMetrics, report_metrics
 from pyspark.worker_util import (
     EvalConf,
     RunnerConf,
@@ -73,13 +73,6 @@ from pyspark.worker_util import (
     setup_memory_limits,
     setup_spark_files,
 )
-
-
-def report_metrics(outfile: BinaryIO, metrics: dict[str, int]) -> None:
-    """Write the worker metrics as a length-prefixed JSON report after METRICS_DATA."""
-    payload = json.dumps(metrics, separators=(",", ":")).encode("utf-8")
-    write_int(SpecialLengths.METRICS_DATA, outfile)
-    write_with_length(payload, outfile)
 
 
 def _exception_message(e: BaseException) -> str:

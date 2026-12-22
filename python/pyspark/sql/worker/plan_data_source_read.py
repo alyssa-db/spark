@@ -16,8 +16,9 @@
 #
 
 import functools
+import time
 from itertools import chain, islice
-from typing import IO, Iterable, Iterator, List, Tuple, Union
+from typing import IO, Any, Iterable, Iterator, List, Optional, Tuple, Union
 
 import pyarrow as pa
 
@@ -51,12 +52,38 @@ from pyspark.worker_util import (
     utf8_deserializer,
 )
 
+# Lazy cold-start warm-up: run the tuple->Arrow conversion path once per worker process to pay
+# its one-time first-use import (pandas/numpy) up front. This fires only on the first TIMED tuple
+# conversion (RTM phase instrumentation), just BEFORE the prep clock starts, so the import lands in
+# the first poll's overall processing time but OUTSIDE pythonRtmArrowPreparationTime. Native-IPC and
+# empty-only connectors never reach the tuple path, so they never trigger it and pay no import.
+_tuple_conversion_warmed = False
+
+
+def _warm_tuple_conversion_once(data_source: DataSource) -> None:
+    global _tuple_conversion_warmed
+    if _tuple_conversion_warmed:
+        return
+    # Set the flag BEFORE converting so the throwaway conversion below (which re-enters this
+    # function with no timer, hence no warm trigger) cannot recurse.
+    _tuple_conversion_warmed = True
+    from pyspark.sql.types import IntegerType, StructField
+
+    # A throwaway 1-column tuple conversion; the import it triggers is process-global, so the schema
+    # is irrelevant and the result is discarded.
+    list(
+        records_to_arrow_batches(
+            iter([(0,)]), 1, StructType([StructField("warmup", IntegerType())]), data_source
+        )
+    )
+
 
 def records_to_arrow_batches(
     output_iter: Union[Iterator[Tuple], Iterator[pa.RecordBatch]],
     max_arrow_batch_size: int,
     return_type: StructType,
     data_source: DataSource,
+    arrow_prep_timer: Optional[Any] = None,
 ) -> Iterable[pa.RecordBatch]:
     """
     First check if the iterator yields PyArrow's `pyarrow.RecordBatch`, if so, yield
@@ -124,52 +151,72 @@ def records_to_arrow_batches(
     def batched(iterator: Iterator, n: int) -> Iterator:
         return iter(functools.partial(lambda it: list(islice(it, n)), iterator), [])
 
-    for batch in batched(output_iter, max_arrow_batch_size):
-        pylist: List[List] = [[] for _ in range(num_cols)]
-        for result in batch:
-            # Validate the output row schema.
-            if hasattr(result, "__len__") and len(result) != num_cols:
-                raise PySparkRuntimeError(
-                    errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
-                    messageParameters={
-                        "expected": str(num_cols),
-                        "actual": str(len(result)),
-                    },
-                )
-
-            # Validate the output row type.
-            if not isinstance(result, (list, tuple)):
-                raise PySparkRuntimeError(
-                    errorClass="DATA_SOURCE_INVALID_RETURN_TYPE",
-                    messageParameters={
-                        "type": type(result).__name__,
-                        "name": data_source.name(),
-                        "supported_types": "tuple, list, `pyspark.sql.types.Row`,"
-                        " `pyarrow.RecordBatch`",
-                    },
-                )
-
-            # Assign output values by name of the field, not position, if the result is a
-            # named `Row` object.
-            if isinstance(result, Row) and hasattr(result, "__fields__"):
-                # Check if the names are the same as the schema.
-                if set(result.__fields__) != col_name_set:
+    # When a timer is supplied (RTM phase instrumentation only), bracket the tuple-to-Arrow
+    # conversion below with a local clock -- NOT the `batched` source pull, which is timed as
+    # source-read upstream. The non-RTM path passes None and pays only one boolean check per batch
+    # (no per-batch context manager); the accumulated total is published once in the finally.
+    timed = arrow_prep_timer is not None
+    # On the first TIMED tuple conversion in this process, pay the one-time import now -- before
+    # the prep clock starts below -- so it is excluded from pythonRtmArrowPreparationTime. Only the
+    # tuple path reaches here (native IPC returned above), so native/empty connectors never warm.
+    if timed:
+        _warm_tuple_conversion_once(data_source)
+    clock = time.perf_counter_ns
+    prep_ns = 0
+    try:
+        for batch in batched(output_iter, max_arrow_batch_size):
+            if timed:
+                prep_start_ns = clock()
+            pylist: List[List] = [[] for _ in range(num_cols)]
+            for result in batch:
+                # Validate the output row schema.
+                if hasattr(result, "__len__") and len(result) != num_cols:
                     raise PySparkRuntimeError(
                         errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
                         messageParameters={
-                            "expected": str(column_names),
-                            "actual": str(result.__fields__),
+                            "expected": str(num_cols),
+                            "actual": str(len(result)),
                         },
                     )
-                # Assign the values by name.
-                for name in column_names:
-                    idx = col_mapping[name]
-                    pylist[idx].append(column_converters[idx](result[name]))
-            else:
-                for col in range(num_cols):
-                    pylist[col].append(column_converters[col](result[col]))
-        batch = pa.RecordBatch.from_arrays(pylist, schema=pa_schema)
-        yield batch
+
+                # Validate the output row type.
+                if not isinstance(result, (list, tuple)):
+                    raise PySparkRuntimeError(
+                        errorClass="DATA_SOURCE_INVALID_RETURN_TYPE",
+                        messageParameters={
+                            "type": type(result).__name__,
+                            "name": data_source.name(),
+                            "supported_types": "tuple, list, `pyspark.sql.types.Row`,"
+                            " `pyarrow.RecordBatch`",
+                        },
+                    )
+
+                # Assign output values by name of the field, not position, if the result is a
+                # named `Row` object.
+                if isinstance(result, Row) and hasattr(result, "__fields__"):
+                    # Check if the names are the same as the schema.
+                    if set(result.__fields__) != col_name_set:
+                        raise PySparkRuntimeError(
+                            errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
+                            messageParameters={
+                                "expected": str(column_names),
+                                "actual": str(result.__fields__),
+                            },
+                        )
+                    # Assign the values by name.
+                    for name in column_names:
+                        idx = col_mapping[name]
+                        pylist[idx].append(column_converters[idx](result[name]))
+                else:
+                    for col in range(num_cols):
+                        pylist[col].append(column_converters[col](result[col]))
+            built = pa.RecordBatch.from_arrays(pylist, schema=pa_schema)
+            if timed:
+                prep_ns += clock() - prep_start_ns
+            yield built
+    finally:
+        if timed:
+            arrow_prep_timer.add_duration_ns(prep_ns)
 
 
 def write_read_func_and_partitions(

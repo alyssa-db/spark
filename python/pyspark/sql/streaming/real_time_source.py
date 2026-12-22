@@ -70,27 +70,66 @@ class _RealTimePartitionReader:
         )
 
         def records() -> Iterator[Tuple]:
+            # Source-read timing: a local perf clock and local total around self.poll() and each
+            # connector next(). authorize_next_poll (the permission handshake) runs OUTSIDE these
+            # timed spans, so it is excluded by placement -- no pause/resume needed. Published once
+            # per response in the finally, even on poll exhaustion or error.
+            clock = time.perf_counter_ns
+            pulled_ns = 0
             latest_offset = None
             first_poll = True
-            while True:
-                now = time.monotonic()
-                if not first_poll and now >= deadline:
-                    break
-                remaining_ms = max(0.0, deadline - now) * 1000.0
-                if not first_poll:
-                    authorized_ms = authorize_next_poll()
-                    if authorized_ms <= 0:
+            try:
+                while True:
+                    now = time.monotonic()
+                    if not first_poll and now >= deadline:
                         break
-                    remaining_ms = min(
-                        authorized_ms, max(0.0, deadline - time.monotonic()) * 1000.0
-                    )
-                first_poll = False
-                poll_records, offset = self.poll(remaining_ms)
-                yield from poll_records
-                latest_offset = offset
-            self.offset = latest_offset
+                    remaining_ms = max(0.0, deadline - now) * 1000.0
+                    if not first_poll:
+                        authorized_ms = authorize_next_poll()
+                        if authorized_ms <= 0:
+                            break
+                        remaining_ms = min(
+                            authorized_ms, max(0.0, deadline - time.monotonic()) * 1000.0
+                        )
+                    first_poll = False
+                    start_ns = clock()
+                    poll_records, offset = self.poll(remaining_ms)
+                    iterator = iter(poll_records)
+                    pulled_ns += clock() - start_ns
+                    # The manual next() loop (needed to time each advance) must match `yield
+                    # from` cleanup EXACTLY. Only a consumer close (GeneratorExit thrown into this
+                    # generator) closes the connector iterator; a normal drain ends via
+                    # StopIteration and a connector error propagates through the connector's own
+                    # frame -- in both of those cases we do NOT close it here, so a drained iterator
+                    # is not redundantly closed and a connector error is never masked. A plain
+                    # iterator without close() is left untouched.
+                    try:
+                        while True:
+                            start_ns = clock()
+                            try:
+                                record = next(iterator)
+                            except StopIteration:
+                                pulled_ns += clock() - start_ns
+                                break
+                            pulled_ns += clock() - start_ns
+                            yield record
+                    except GeneratorExit:
+                        close = getattr(iterator, "close", None)
+                        if close is not None:
+                            close()
+                        raise
+                    latest_offset = offset
+                self.offset = latest_offset
+            finally:
+                self._source_read_ns = getattr(self, "_source_read_ns", 0) + pulled_ns
 
         return records()
+
+    def take_source_read_ns(self) -> int:
+        """Return and clear the source-read nanoseconds accumulated since the last call."""
+        value = getattr(self, "_source_read_ns", 0)
+        self._source_read_ns = 0
+        return value
 
     def close(self) -> None:
         self.reader.close()

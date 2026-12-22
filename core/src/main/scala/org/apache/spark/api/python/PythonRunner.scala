@@ -488,7 +488,7 @@ private[spark] object BasePythonRunner extends Logging {
   }
 
   /** Decode every METRICS_DATA field as a named int64; reject other values. */
-  private[python] def readWorkerMetrics(stream: DataInputStream): Map[String, Long] = {
+  private[spark] def readWorkerMetrics(stream: DataInputStream): Map[String, Long] = {
     val length = stream.readInt()
     if (length <= 0) {
       throw new SparkException(s"Invalid Python worker report length: $length")
