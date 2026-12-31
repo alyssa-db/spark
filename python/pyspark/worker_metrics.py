@@ -18,9 +18,12 @@
 
 """Shared metrics and reusable timers for a Python worker process."""
 
+import json
 import threading
 import time
-from typing import Any, ClassVar, Optional
+from typing import Any, BinaryIO, ClassVar, Optional
+
+from pyspark.serializers import SpecialLengths, write_int, write_with_length
 
 
 class _WorkerTimer:
@@ -131,3 +134,10 @@ class WorkerMetrics:
             **self._values_in_report_units,
             **{name: duration // 1_000_000 for name, duration in self._duration_totals_ns.items()},
         }
+
+
+def report_metrics(outfile: BinaryIO, metrics: dict[str, int]) -> None:
+    """Write the worker metrics as a length-prefixed JSON report after METRICS_DATA."""
+    payload = json.dumps(metrics, separators=(",", ":")).encode("utf-8")
+    write_int(SpecialLengths.METRICS_DATA, outfile)
+    write_with_length(payload, outfile)

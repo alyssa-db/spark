@@ -40,7 +40,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.VectorSchemaRoot
-import org.apache.arrow.vector.ipc.ArrowStreamWriter
+import org.apache.arrow.vector.ipc.{ArrowStreamReader, ArrowStreamWriter}
 import org.mockito.ArgumentMatchers.{any, anyLong, eq => eqTo}
 import org.mockito.Mockito.{doAnswer, mock, verify, when}
 import org.mockito.invocation.InvocationOnMock
@@ -48,12 +48,22 @@ import org.mockito.invocation.InvocationOnMock
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.api.python.{PythonWorker, PythonWorkerFactory, PythonWorkerUtils, SimplePythonFunction, SpecialLengths}
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.connector.metric.CustomTaskMetric
 import org.apache.spark.sql.execution.arrow.ArrowWriter
+import org.apache.spark.sql.execution.datasources.v2.python.{PythonCustomMaxMetric, PythonCustomMaxTaskMetric, PythonCustomSizeMaxMetric, PythonCustomTaskMetric, PythonCustomTimingMetric, PythonRealTimePartitionReaderFactory}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.ArrowUtils
-import org.apache.spark.util.{CollectionAccumulator, ThreadUtils}
+import org.apache.spark.util.{CollectionAccumulator, MetricUtils, ThreadUtils}
 
 class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkContext {
+  private def writeMetricsReport(out: DataOutputStream): Unit = {
+    out.writeInt(SpecialLengths.METRICS_DATA)
+    PythonWorkerUtils.writeUTF(
+      """{"bootTimestampMs":0,"initTimestampMs":0,"finishTimestampMs":0,
+        |"pythonExecutionDurationMs":0,"pythonRtmArrowPreparationTime":0,
+        |"pythonDataWriteTime":0}""".stripMargin, out)
+  }
+
   private val schema = StructType.fromDDL("id INT")
   private val scriptedMonitors = ArrayBuffer.empty[Thread]
 
@@ -69,6 +79,339 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
         s"(thread IDs: ${scriptedMonitors.map(_.threadId()).mkString(", ")})")
     } finally {
       super.afterAll()
+    }
+  }
+
+  test("complete responses parse metrics before counting, retain skipped offsets and alignment") {
+    import PythonStreamingSourceRunner._
+    val metrics = new PythonRealTimeMetrics(0L, 0L)
+    def response(status: Int, offset: String = "3", report: String = "valid") = {
+      val bytes = new ByteArrayOutputStream()
+      val out = new DataOutputStream(bytes)
+      out.writeInt(status)
+      if (status == POLL_COMPLETED) PythonWorkerUtils.writeUTF(offset, out)
+      report match {
+        case "valid" => writeMetricsReport(out)
+        case "wrong" => out.writeInt(123)
+        case "truncated" =>
+          out.writeInt(SpecialLengths.METRICS_DATA)
+          out.writeInt(100)
+          out.writeByte(1)
+        case "missing" =>
+          out.writeInt(SpecialLengths.METRICS_DATA)
+          PythonWorkerUtils.writeUTF("{}", out)
+      }
+      out.writeInt(987)
+      new DataInputStream(new ByteArrayInputStream(bytes.toByteArray))
+    }
+    def complete(in: DataInputStream, hadData: Boolean, previous: Option[String]) =
+      PythonRealTimePollCompletion.complete(
+        new ByteArrayInputStream(Array.emptyByteArray), in, hadData, previous, Some(metrics))
+    for (hadData <- Seq(false, true)) {
+      val in = response(POLL_COMPLETED)
+      val before = metrics.snapshot("pythonRtmResponsesCompleted")
+      assert(complete(in, hadData, None).contains("3"))
+      assert(in.readInt() == 987)
+      assert(metrics.snapshot("pythonRtmResponsesCompleted") == before + 1)
+    }
+    for (previous <- Seq(None, Some("3"))) {
+      val in = response(POLL_SKIPPED)
+      val before = metrics.snapshot("pythonRtmResponsesCompleted")
+      assert(complete(in, false, previous) == previous)
+      assert(in.readInt() == 987)
+      assert(metrics.snapshot("pythonRtmResponsesCompleted") == before + 1)
+      val snapshot = metrics.snapshot
+      assert(metrics.snapshot == snapshot)
+    }
+    for (status <- Seq(POLL_COMPLETED, POLL_SKIPPED);
+        malformed <- Seq("wrong", "truncated", "missing")) {
+      val before = metrics.snapshot
+      intercept[Exception] { complete(response(status, report = malformed), false, Some("3")) }
+      assert(metrics.snapshot == before)
+    }
+    val before = metrics.snapshot
+    intercept[Exception] { complete(response(POLL_SKIPPED), true, Some("3")) }
+    intercept[Exception] { complete(response(7), false, Some("3")) }
+    assert(metrics.snapshot == before)
+  }
+
+  test("reports replace timings while JVM batch stats accumulate; readers independent") {
+    def report(processing: Long, finish: Long): DataInputStream = {
+      val output = new ByteArrayOutputStream()
+      val data = new DataOutputStream(output)
+      data.writeInt(SpecialLengths.METRICS_DATA)
+      // Batch rows/count/bytes/responses are JVM-side. Python registers both RTM phase keys at
+      // partition init, so every report carries them (here all 0); the JVM reads each strictly.
+      PythonWorkerUtils.writeUTF(
+        s"""{"bootTimestampMs":110,"initTimestampMs":130,"finishTimestampMs":$finish,
+           |"pythonExecutionDurationMs":$processing,
+           |"pythonRtmArrowPreparationTime":0,"pythonDataWriteTime":0}""".stripMargin, data)
+      new DataInputStream(new ByteArrayInputStream(output.toByteArray))
+    }
+    val metrics = new PythonRealTimeMetrics(100L, 19L)
+    val other = new PythonRealTimeMetrics(100L, 31L)
+    // Increasing rows (3 -> 5) and bytes (11 -> 17) prove a running max, not first-value-wins.
+    metrics.addReceivedBatch(3L, 11L)
+    metrics.addReceivedBatch(5L, 17L)
+    metrics.countResponse()
+    metrics.readReport(report(7L, 150L))
+    assert(metrics.snapshot == Map(
+      "pythonDataSent" -> 19L, "pythonDataReceived" -> 28L,
+      "pythonBootTime" -> 10L, "pythonInitTime" -> 20L,
+      "pythonTotalTime" -> 50L, "pythonProcessingTime" -> 7L,
+      // Byte total is pythonDataReceived (no duplicate); peak is the larger batch (17).
+      "pythonRtmBatchBytesMax" -> 17L,
+      "pythonRtmBatchesReceived" -> 2L, "pythonRtmBatchRowsReceived" -> 8L,
+      "pythonRtmBatchRowsMax" -> 5L, "pythonRtmResponsesCompleted" -> 1L,
+      // RTM phase timers: this fixture carries both required wire keys at zero.
+      "pythonRtmArrowPreparationTime" -> 0L,
+      "pythonRtmArrowOutputTime" -> 0L))
+    // A second, smaller batch in a second response: JVM stats accumulate, peaks hold, the report
+    // replaces timings.
+    metrics.addReceivedBatch(1L, 9L)
+    metrics.countResponse()
+    metrics.readReport(report(13L, 200L))
+    assert(metrics.snapshot("pythonProcessingTime") == 13L)
+    assert(metrics.snapshot("pythonTotalTime") == 100L)
+    assert(metrics.snapshot("pythonRtmBatchesReceived") == 3L)
+    assert(metrics.snapshot("pythonRtmBatchRowsReceived") == 9L)
+    assert(metrics.snapshot("pythonRtmBatchRowsMax") == 5L)
+    assert(metrics.snapshot("pythonRtmBatchBytesMax") == 17L)
+    assert(metrics.snapshot("pythonDataReceived") == 37L)
+    assert(metrics.snapshot("pythonRtmResponsesCompleted") == 2L)
+    // Independent reader: no batches, no responses.
+    assert(other.snapshot("pythonProcessingTime") == 0L)
+    assert(other.snapshot("pythonDataReceived") == 0L)
+    assert(other.snapshot("pythonDataSent") == 31L)
+    assert(other.snapshot("pythonRtmBatchesReceived") == 0L)
+    assert(other.snapshot("pythonRtmResponsesCompleted") == 0L)
+    assert(other.snapshot("pythonRtmBatchBytesMax") == 0L)
+    val reused = new PythonRealTimeMetrics(120L, 0L)
+    reused.readReport(report(0L, 140L))
+    assert(reused.snapshot("pythonBootTime") == 0L)
+    assert(reused.snapshot("pythonInitTime") == 10L)
+    // An empty (no-batch) response still counts once via countResponse.
+    val emptyResp = new PythonRealTimeMetrics(0L, 0L)
+    emptyResp.countResponse()
+    emptyResp.readReport(report(0L, 0L))
+    assert(emptyResp.snapshot("pythonRtmResponsesCompleted") == 1L)
+    assert(emptyResp.snapshot("pythonRtmBatchesReceived") == 0L)
+    val before = metrics.snapshot
+    intercept[EOFException] {
+      val output = new ByteArrayOutputStream()
+      val data = new DataOutputStream(output)
+      data.writeInt(SpecialLengths.METRICS_DATA)
+      data.writeInt(100)
+      val truncated = new DataInputStream(new ByteArrayInputStream(output.toByteArray))
+      metrics.readReport(truncated)
+    }
+    assert(metrics.snapshot == before)
+  }
+
+  // The two RTM phase keys the strict readReport contract requires in every report. The source key
+  // for arrow-output is the serializer's shared pythonDataWriteTime, mapped to the RTM name at the
+  // seam; the preparation phase carries its own name.
+  private val rtmPhaseWireKeys = Seq(
+    "pythonRtmArrowPreparationTime", "pythonDataWriteTime")
+
+  private def phaseReport(entries: (String, Long)*): DataInputStream = {
+    val output = new ByteArrayOutputStream()
+    val data = new DataOutputStream(output)
+    data.writeInt(SpecialLengths.METRICS_DATA)
+    val base = Seq("bootTimestampMs" -> 100L, "initTimestampMs" -> 100L,
+      "finishTimestampMs" -> 100L, "pythonExecutionDurationMs" -> 0L)
+    val json = (base ++ entries).map { case (k, v) => s""""$k":$v""" }.mkString("{", ",", "}")
+    PythonWorkerUtils.writeUTF(json, data)
+    new DataInputStream(new ByteArrayInputStream(output.toByteArray))
+  }
+
+  test("readReport maps two distinct RTM phase keys; arrow-output only via pythonDataWriteTime") {
+    // Two DISTINCT values so a swapped key cannot pass by coincidence. Arrow-output is carried by
+    // the serializer's shared key pythonDataWriteTime, mapped to the RTM name at the seam.
+    val m = new PythonRealTimeMetrics(100L, 0L)
+    m.readReport(phaseReport(
+      "pythonRtmArrowPreparationTime" -> 22L,
+      "pythonDataWriteTime" -> 33L))
+    assert(m.snapshot("pythonRtmArrowPreparationTime") == 22L)
+    assert(m.snapshot("pythonRtmArrowOutputTime") == 33L)
+  }
+
+  test("readReport fails loudly when any RTM phase key is missing (strict contract)") {
+    // Python registers both keys at partition init, so a report missing any one is a protocol
+    // break (not a 0 default). Drop each key in turn and require a key-not-found failure.
+    val full = rtmPhaseWireKeys.map(_ -> 7L)
+    for (missing <- rtmPhaseWireKeys) {
+      val remaining = full.filterNot(_._1 == missing)
+      withClue(s"missing $missing: ") {
+        intercept[NoSuchElementException] {
+          new PythonRealTimeMetrics(100L, 0L).readReport(phaseReport(remaining: _*))
+        }
+      }
+    }
+    // Rename negative controls (these build the wire-JSON report directly, simulating what a
+    // renamed Python key would send): if the worker emitted the FINAL RTM name for arrow-output, or
+    // a typo'd source key, the expected wire key is absent and readReport must fail, not read 0.
+    def renameKey(from: String, to: String): Seq[(String, Long)] =
+      rtmPhaseWireKeys.map(k => (if (k == from) to else k) -> 7L)
+    for (renamed <- Seq(
+        renameKey("pythonDataWriteTime", "pythonRtmArrowOutputTime"),
+        renameKey("pythonRtmArrowPreparationTime", "pythonRtmArrowPrepTypo"))) {
+      intercept[NoSuchElementException] {
+        new PythonRealTimeMetrics(100L, 0L).readReport(phaseReport(renamed: _*))
+      }
+    }
+  }
+
+  test("RTM phase timers sum across tasks, not peak") {
+    // The timing renderer reports the total (20 + 30 = 50 ms) across per-task values.
+    val timing = new PythonCustomTimingMetric("pythonRtmArrowPreparationTime", "d")
+    assert(timing.aggregateTaskMetrics(Array(20L, 30L)) ==
+      MetricUtils.stringValue("timing", Array(20L, 30L), Array.empty[Long]))
+    // Per-name reduce of two readers' phase task metrics sums (base sum-merge, not max): 20+30=50.
+    def reader(src: Long): Seq[CustomTaskMetric] =
+      Seq(PythonRealTimePartitionReaderFactory.taskMetric("pythonRtmArrowPreparationTime", src))
+    val merged = (reader(20L) ++ reader(30L))
+      .groupBy(_.name)
+      .map { case (name, ms) => name -> ms.reduce((x, y) => x.mergeWith(y)).value }
+    assert(merged("pythonRtmArrowPreparationTime") == 50L)
+  }
+
+  test("timing metric deserialization retains duration formatting without a name") {
+    val metric = classOf[PythonCustomTimingMetric].getConstructor().newInstance()
+    assert(metric.name == null)
+    assert(metric.aggregateTaskMetrics(Array(1234L)) ==
+      MetricUtils.stringValue("timing", Array(1234L), Array.empty[Long]))
+    assert(!metric.aggregateTaskMetrics(Array(1234L)).endsWith("B"))
+  }
+
+  test("batch peak metrics aggregate as a maximum across tasks, not a sum") {
+    // Multiple per-task values must reduce to the maximum, not the sum. No-arg deserialization
+    // (as the status store performs) must keep the max semantics.
+    val rowsMax = classOf[PythonCustomMaxMetric].getConstructor().newInstance()
+    assert(rowsMax.name == null)
+    assert(rowsMax.aggregateTaskMetrics(Array(3L, 11L, 7L)) == "11")
+    assert(rowsMax.aggregateTaskMetrics(Array.empty[Long]) == "0")
+    assert(new PythonCustomMaxMetric("pythonRtmBatchRowsMax", "d")
+      .aggregateTaskMetrics(Array(3L, 11L, 7L)) == "11")
+
+    val bytesMax = classOf[PythonCustomSizeMaxMetric].getConstructor().newInstance()
+    assert(bytesMax.name == null)
+    // Larger of the per-task peaks, formatted as a size (bytes), never summed.
+    assert(bytesMax.aggregateTaskMetrics(Array(1024L, 4096L, 2048L)) ==
+      MetricUtils.stringValue("size", Array(4096L), Array.empty[Long]))
+    assert(bytesMax.aggregateTaskMetrics(Array(1024L, 4096L, 2048L)).endsWith("B"))
+  }
+
+  test("PythonCustomMaxTaskMetric merges as a maximum") {
+    val a = new PythonCustomMaxTaskMetric("pythonRtmBatchRowsMax", 3L)
+    val b = new PythonCustomMaxTaskMetric("pythonRtmBatchRowsMax", 7L)
+    assert(a.mergeWith(b).value == 7L)
+    assert(b.mergeWith(a).value == 7L) // commutative
+    assert(a.mergeWith(b).isInstanceOf[PythonCustomMaxTaskMetric]) // same type
+    val eq1 = new PythonCustomMaxTaskMetric("pythonRtmBatchRowsMax", 5L)
+    val eq2 = new PythonCustomMaxTaskMetric("pythonRtmBatchRowsMax", 5L)
+    assert(eq1.mergeWith(eq2).value == 5L) // equal values kept
+    val mismatch = intercept[IllegalArgumentException] {
+      a.mergeWith(new PythonCustomMaxTaskMetric("pythonRtmBatchBytesMax", 1L))
+    }
+    assert(mismatch.getMessage.contains("pythonRtmBatchRowsMax") &&
+      mismatch.getMessage.contains("pythonRtmBatchBytesMax"))
+  }
+
+  test("reader selects max-merge task metrics only for the two peaks") {
+    val allNames = Seq(
+      "pythonBootTime", "pythonInitTime", "pythonTotalTime", "pythonProcessingTime",
+      "pythonDataSent", "pythonDataReceived", "pythonRtmBatchesReceived",
+      "pythonRtmBatchRowsReceived",
+      "pythonRtmResponsesCompleted",
+      // RTM phase timers sum across tasks like the other timing metrics (not peaks).
+      "pythonRtmArrowPreparationTime", "pythonRtmArrowOutputTime",
+      "pythonRtmBatchRowsMax", "pythonRtmBatchBytesMax")
+    assert(allNames.length == 13)
+    allNames.foreach { name =>
+      val tm = PythonRealTimePartitionReaderFactory.taskMetric(name, 1L)
+      if (name == "pythonRtmBatchRowsMax" || name == "pythonRtmBatchBytesMax") {
+        assert(tm.isInstanceOf[PythonCustomMaxTaskMetric], s"$name should be max-merge")
+      } else {
+        assert(tm.isInstanceOf[PythonCustomTaskMetric] &&
+          !tm.isInstanceOf[PythonCustomMaxTaskMetric], s"$name should be sum-merge")
+      }
+    }
+  }
+
+  test("in-task per-name merge: peaks take max, counts sum") {
+    // Mirrors DataSourceRDD.mergeAndUpdateCustomMetrics: reduce two readers' task metrics per name
+    // with mergeWith. A peak name (3,7) -> 7; a count name (2,5) -> 7.
+    def reader(rowsMax: Long, count: Long): Seq[CustomTaskMetric] = Seq(
+      PythonRealTimePartitionReaderFactory.taskMetric("pythonRtmBatchRowsMax", rowsMax),
+      PythonRealTimePartitionReaderFactory.taskMetric("pythonRtmBatchesReceived", count))
+    val merged = (reader(3L, 2L) ++ reader(7L, 5L))
+      .groupBy(_.name)
+      .map { case (name, metrics) => name -> metrics.reduce((x, y) => x.mergeWith(y)).value }
+    assert(merged("pythonRtmBatchRowsMax") == 7L)
+    assert(merged("pythonRtmBatchesReceived") == 7L)
+  }
+
+  Seq(1, 17, 65536).foreach { chunkSize =>
+    test(s"received bytes count Arrow batches independently of frames - chunk=$chunkSize") {
+      import PythonStreamingSourceRunner._
+      val bytes = arrowStreamBytes(Seq(Seq.empty, Seq(1), Seq(2, 3)))
+      val allocator = newReaderAllocator()
+      val reference = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)
+      var expected = 0L
+      var batches = 0
+      var refBytesMax = 0L
+      var refRowsTotal = 0L
+      var refRowsMax = 0L
+      try {
+        val refRoot = reference.getVectorSchemaRoot()
+        var finished = false
+        while (!finished) {
+          val before = reference.bytesRead()
+          if (reference.loadNextBatch()) {
+            val delta = reference.bytesRead() - before
+            expected += delta
+            if (delta > refBytesMax) refBytesMax = delta
+            val refRows = refRoot.getRowCount.toLong
+            refRowsTotal += refRows
+            if (refRows > refRowsMax) refRowsMax = refRows
+            batches += 1
+          } else finished = true
+        }
+      } finally reference.close()
+      assert(batches == 3)
+      assert(expected > 0 && expected < bytes.length)
+      // Reference batches hold 0, 1, 2 rows (Seq.empty, Seq(1), Seq(2,3)).
+      assert(refRowsTotal == 3 && refRowsMax == 2)
+      val output = new ByteArrayOutputStream()
+      val data = new DataOutputStream(output)
+      bytes.grouped(chunkSize).foreach { chunk =>
+        data.writeInt(POLL_DATA)
+        data.writeInt(chunk.length)
+        data.write(chunk)
+      }
+      data.writeInt(POLL_DATA_END)
+      data.writeInt(99)
+      val input = new DataInputStream(new ByteArrayInputStream(output.toByteArray))
+      val frames = new PythonRealTimeArrowInput(input)
+      val metrics = new PythonRealTimeMetrics(0L, 0L)
+      val rows = IncrementalArrowRows(frames, allocator, schema, metrics.addReceivedBatch)
+      try {
+        assert(Iterator.continually(rows.nextRow()).takeWhile(_.nonEmpty)
+          .map(_.get.getInt(0)).toVector == Vector(1, 2, 3))
+        // Byte total is pythonDataReceived; the peak is exactly the largest single record-batch
+        // message, and rows/count match the reference reader.
+        assert(metrics.snapshot("pythonDataReceived") == expected)
+        assert(metrics.snapshot("pythonRtmBatchBytesMax") == refBytesMax)
+        assert(metrics.snapshot("pythonRtmBatchesReceived") == 3L)
+        assert(metrics.snapshot("pythonRtmBatchRowsReceived") == refRowsTotal)
+        assert(metrics.snapshot("pythonRtmBatchRowsMax") == refRowsMax)
+        assert(frames.read() == -1)
+        assert(input.readInt() == 99)
+      } finally {
+        rows.close()
+        allocator.close()
+      }
     }
   }
 
@@ -423,6 +766,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
             PythonStreamingSourceRunner.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID)
           assert(PythonWorkerUtils.readBytes(input).isEmpty)
           output.writeInt(0)
+          writeMetricsReport(output)
           output.flush()
           assert(input.readInt() == PythonStreamingSourceRunner.STOP_FUNC_ID)
           assert(input.readInt() == SpecialLengths.END_OF_STREAM)
@@ -1090,6 +1434,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
     withScriptedRunner { out =>
       out.writeInt(0)
       out.writeInt(0)
+      writeMetricsReport(out)
       out.writeInt(7)
     } { (runner, _) =>
       runner.init()
@@ -1128,6 +1473,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
         withScriptedRunner { out =>
           out.writeInt(0)
           out.writeInt(0)
+          writeMetricsReport(out)
           out.writeInt(POLL_RESULT)
           val body = new ByteArrayOutputStream()
           val bodyOut = new DataOutputStream(body)
@@ -1145,6 +1491,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
           if (reply != "eof") {
             out.writeInt(POLL_DATA_END)
             writeSuccessTrailer(out, "3")
+            writeMetricsReport(out)
             out.writeInt(0)
             out.writeInt(SpecialLengths.END_OF_STREAM)
           }
@@ -1175,6 +1522,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
       withScriptedRunner { out =>
         out.writeInt(0)
         out.writeInt(0)
+        writeMetricsReport(out)
         out.writeInt(updates)
         if (updates == 1) PythonWorkerUtils.writeBytes(Array[Byte](5, 6), out)
         out.writeInt(SpecialLengths.END_OF_STREAM)
@@ -1191,6 +1539,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
           withScriptedRunner { out =>
             out.writeInt(0)
             out.writeInt(0)
+            writeMetricsReport(out)
             if (action == "stop") out.writeInt(0)
             reply match {
               case "malformed" => out.writeInt(if (action == "stop") 7 else -7)
