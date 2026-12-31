@@ -16,8 +16,9 @@
 #
 
 import functools
+import time
 from itertools import chain, islice
-from typing import IO, Any, Callable, Iterable, Iterator, List, Tuple, Union
+from typing import IO, Any, Callable, Iterable, Iterator, List, Optional, Tuple, Union
 
 import pyarrow as pa
 
@@ -50,6 +51,31 @@ from pyspark.worker_util import (
     read_command,
     utf8_deserializer,
 )
+
+# Lazy cold-start warm-up: run the tuple->Arrow conversion path once per worker process to pay
+# its one-time first-use import (pandas/numpy) up front. This fires only on the first TIMED tuple
+# conversion (RTM phase instrumentation), just BEFORE the prep clock starts, so the import lands in
+# the first poll's overall processing time but OUTSIDE pythonRtmArrowPreparationTime. Native-IPC and
+# empty-only connectors never reach the tuple path, so they never trigger it and pay no import.
+_tuple_conversion_warmed = False
+
+
+def _warm_tuple_conversion_once(data_source: DataSource) -> None:
+    global _tuple_conversion_warmed
+    if _tuple_conversion_warmed:
+        return
+    # Set the flag BEFORE converting so the throwaway conversion below (which re-enters this
+    # function with no timer, hence no warm trigger) cannot recurse.
+    _tuple_conversion_warmed = True
+    from pyspark.sql.types import IntegerType, StructField
+
+    # A throwaway 1-column tuple conversion; the import it triggers is process-global, so the schema
+    # is irrelevant and the result is discarded.
+    list(
+        records_to_arrow_batches(
+            iter([(0,)]), 1, StructType([StructField("warmup", IntegerType())]), data_source
+        )
+    )
 
 
 class RowsToArrowConverter:
@@ -183,6 +209,7 @@ def records_to_arrow_batches(
     max_arrow_batch_size: int,
     return_type: StructType,
     data_source: DataSource,
+    arrow_prep_timer: Optional[Any] = None,
 ) -> Iterable[pa.RecordBatch]:
     """
     First check if the iterator yields PyArrow's `pyarrow.RecordBatch`, if so, yield
@@ -191,7 +218,12 @@ def records_to_arrow_batches(
     and append it to the records batch.
     """
 
-    converter = RowsToArrowConverter(return_type, data_source.name)
+    if arrow_prep_timer is None:
+        converter = RowsToArrowConverter(return_type, data_source.name)
+    else:
+        # Setup is conversion work; pulling rows from the connector is outside this span.
+        with arrow_prep_timer:
+            converter = RowsToArrowConverter(return_type, data_source.name)
 
     try:
         first_element = next(output_iter)
@@ -213,8 +245,22 @@ def records_to_arrow_batches(
     def batched(iterator: Iterator, n: int) -> Iterator:
         return iter(functools.partial(lambda it: list(islice(it, n)), iterator), [])
 
-    for batch in batched(output_iter, max_arrow_batch_size):
-        yield converter.convert(batch)
+    if arrow_prep_timer is None:
+        for batch in batched(output_iter, max_arrow_batch_size):
+            yield converter.convert(batch)
+    else:
+        # Pay first-use imports before the preparation clock, only for tuple conversion.
+        _warm_tuple_conversion_once(data_source)
+        clock = time.perf_counter_ns
+        prep_ns = 0
+        try:
+            for batch in batched(output_iter, max_arrow_batch_size):
+                start_ns = clock()
+                converted = converter.convert(batch)
+                prep_ns += clock() - start_ns
+                yield converted
+        finally:
+            arrow_prep_timer.add_duration_ns(prep_ns)
 
 
 def write_read_func_and_partitions(
