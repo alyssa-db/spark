@@ -226,6 +226,9 @@ class RealTimeSourceTests(unittest.TestCase):
         """RTM output capture includes deserialize, reader, open, polls and close once."""
         response, stdout, stderr = self._output_capture_round_trip(enabled=True)
         self.assertEqual([read_int(response), read_int(response)], [0, 0])
+        self.assertEqual(read_int(response), SpecialLengths.METRICS_DATA)
+        initial = json.loads(response.read(read_int(response)))
+        self.assertEqual(initial["pythonExecutionDurationMs"], 0)
         for position in (1, 2):
             self.assertEqual(read_int(response), worker.POLL_RESULT)
             arrow = self._read_arrow_frames(response)
@@ -235,6 +238,8 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual([row for b in batches for row in b.to_pylist()], [{"id": position}])
             self.assertEqual(read_int(response), worker.POLL_COMPLETED)
             self.assertEqual(json.loads(response.read(read_int(response))), position)
+            self.assertEqual(read_int(response), SpecialLengths.METRICS_DATA)
+            self.assertIn("pythonDataWriteTime", json.loads(response.read(read_int(response))))
         self.assertEqual(
             [read_int(response), read_int(response)], [0, SpecialLengths.END_OF_STREAM]
         )
@@ -256,6 +261,9 @@ class RealTimeSourceTests(unittest.TestCase):
         """Streams and handlers are restored when the fixture catches the worker SystemExit."""
         response, stdout, _ = self._output_capture_round_trip(enabled=True, fail=True)
         self.assertEqual([read_int(response), read_int(response)], [0, 0])
+        self.assertEqual(read_int(response), SpecialLengths.METRICS_DATA)
+        initial = json.loads(response.read(read_int(response)))
+        self.assertEqual(initial["pythonExecutionDurationMs"], 0)
         self.assertEqual(read_int(response), worker.POLL_RESULT)
         self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
         self.assertIn("ordinary output capture error", response.read(read_int(response)).decode())
@@ -334,6 +342,465 @@ class RealTimeSourceTests(unittest.TestCase):
             with self.subTest(incomplete=incomplete.__name__):
                 with self.assertRaisesRegex(TypeError, rf"abstract method '?{method}'?"):
                     incomplete()
+
+    def test_executor_metric_snapshots_include_lazy_iteration_and_exclude_close(self):
+        from pyspark.core.files import SparkFiles
+        from pyspark.taskcontext import TaskContext
+        from pyspark.worker_metrics import WorkerMetrics
+
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def initialOffset(self):
+                return {"0": 0}
+
+            def read(self, partition):
+                raise AssertionError("Use poll")
+
+            def planInputPartitions(self, start):
+                return [InputPartition(0)]
+
+            def poll(self, timeout):
+                def records():
+                    self.lazy_executed = True
+                    yield (1,)
+
+                return records(), 1
+
+            def close(self):
+                assert self.lazy_executed
+                WorkerMetrics().increment("closeOnly", 1)
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader()
+
+        request = io.BytesIO()
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        write_with_length(version.encode(), request)
+        context = dict(
+            stageId=0,
+            partitionId=0,
+            attemptNumber=0,
+            taskAttemptId=0,
+            cpus=1,
+            resources={},
+            localProperties={},
+        )
+        write_with_length(json.dumps(context).encode(), request)
+        write_with_length(b"", request)
+        write_int(0, request)
+        request.write(b"\x00")
+        write_int(0, request)
+        pickleSer._write_with_length(Source({}), request)
+        write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
+        write_int(1, request)
+        write_long(0, request)
+        write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
+        pickleSer._write_with_length(InputPartition(0), request)
+        for _ in range(2):
+            write_int(worker.POLL_FUNC_ID, request)
+            write_long(1000, request)
+        write_int(worker.STOP_FUNC_ID, request)
+        write_int(SpecialLengths.END_OF_STREAM, request)
+        request.seek(0)
+        response = io.BytesIO()
+        old_root, old_path, old_context = SparkFiles._root_directory, sys.path[:], TaskContext.get()
+        try:
+            # A monotonic fake perf clock (each read advances it by 1ms). We assert that cumulative
+            # execution time ACCUMULATES across the two responses, not a brittle exact value tied to
+            # how many clock reads the phase timers happen to add. Per-phase boundaries are checked
+            # separately (connector exclusion, Arrow preparation and serializer output).
+            perf_ticks = [0]
+
+            def fake_perf_counter_ns():
+                perf_ticks[0] += 1_000_000
+                return perf_ticks[0]
+
+            with (
+                patch.object(worker, "_WORKER_ROLE", "executor"),
+                patch(
+                    "pyspark.worker_metrics.time.perf_counter_ns",
+                    side_effect=fake_perf_counter_ns,
+                ),
+                patch(
+                    "pyspark.worker_metrics.time.time_ns",
+                    side_effect=[100_000_000, 110_000_000, 110_000_000, 120_000_000, 140_000_000],
+                ),
+            ):
+                worker.main(request, response)
+        finally:
+            SparkFiles._root_directory = old_root
+            sys.path[:] = old_path
+            TaskContext._setTaskContext(old_context)
+        response.seek(0)
+        self.assertEqual([read_int(response), read_int(response)], [0, 0])
+
+        def report():
+            self.assertEqual(read_int(response), SpecialLengths.METRICS_DATA)
+            return json.loads(response.read(read_int(response)))
+
+        initial = report()
+        self.assertEqual(initial["bootTimestampMs"], 100)
+        self.assertEqual(initial["initTimestampMs"], 110)
+        self.assertEqual(initial["finishTimestampMs"], 110)
+        self.assertEqual(initial["pythonExecutionDurationMs"], 0)
+        executions = []
+        for finish in (120, 140):
+            self.assertEqual(read_int(response), worker.POLL_RESULT)
+            arrow = self._read_arrow_frames(response)
+            self.assertEqual(read_int(arrow), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+            self.assertEqual(read_int(arrow), SpecialLengths.START_ARROW_STREAM)
+            batches = list(ArrowStreamSerializer().load_stream(arrow))
+            self.assertEqual([b.to_pydict() for b in batches], [{"id": [1]}])
+            self.assertEqual(read_int(response), 0)
+            self.assertEqual(json.loads(response.read(read_int(response))), 1)
+            values = report()
+            executions.append(values["pythonExecutionDurationMs"])
+            self.assertEqual(values["finishTimestampMs"], finish)
+            self.assertNotIn("closeOnly", values)
+        # Lazy iteration executed and processing time accumulates across the two responses.
+        self.assertGreaterEqual(executions[0], 0)
+        self.assertGreater(executions[1], executions[0])
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
+        self.assertEqual(response.read(), b"")
+
+    def test_arrow_output_close_does_not_flush_or_close_shared_output(self):
+        # The worker loop owns `outfile` and flushes each complete response once. The non-owning
+        # _RealTimeArrowOutput view must therefore not flush or close the shared output when it is
+        # explicitly closed or finalized by garbage collection; otherwise the response footer and
+        # metrics report split into separate socket sends.
+        import gc
+
+        from pyspark.sql.streaming.python_streaming_source_runner import _RealTimeArrowOutput
+
+        class Tracker(io.BytesIO):
+            def __init__(self):
+                super().__init__()
+                self.flush_count = 0
+
+            def flush(self):
+                self.flush_count += 1
+                super().flush()
+
+        out = Tracker()
+        wrapper = _RealTimeArrowOutput(out)
+        wrapper.write(b"abc")
+        self.assertEqual(out.flush_count, 0)
+        wrapper.close()
+        self.assertEqual(out.flush_count, 0, "close() must not flush the shared output")
+        self.assertFalse(out.closed, "close() must not close the shared output")
+        del wrapper
+        gc.collect()
+        self.assertEqual(out.flush_count, 0, "finalization must not flush the shared output")
+        self.assertFalse(out.closed, "finalization must not close the shared output")
+
+    def test_arrow_preparation_includes_setup_and_tuple_conversion(self):
+        import pyarrow as pa
+
+        from pyspark.sql.worker.plan_data_source_read import records_to_arrow_batches
+        from pyspark.worker_metrics import WorkerMetrics
+
+        schema = StructType([StructField("id", LongType())])
+        ticks = [0]
+
+        def fake_perf():
+            ticks[0] += 1_000_000  # 1ms per clock read, so any timed region registers > 0
+            return ticks[0]
+
+        with patch(
+            "pyspark.sql.worker.plan_data_source_read.time.perf_counter_ns", side_effect=fake_perf
+        ):
+            metrics = WorkerMetrics()
+            metrics.reset()
+            timer = metrics.measure("pythonRtmArrowPreparationTime")
+            list(
+                records_to_arrow_batches(
+                    iter([(1,), (2,)]), 2, schema, DataSource({}), arrow_prep_timer=timer
+                )
+            )
+            self.assertGreater(metrics.to_dict()["pythonRtmArrowPreparationTime"], 0)
+
+            metrics.reset()
+            timer = metrics.measure("pythonRtmArrowPreparationTime")
+            native = pa.record_batch([pa.array([1, 2], type=pa.int64())], names=["id"])
+            list(
+                records_to_arrow_batches(
+                    iter([native]), 2, schema, DataSource({}), arrow_prep_timer=timer
+                )
+            )
+            # Native data bypasses value conversion, but converter setup is still timed.
+            self.assertGreater(metrics.to_dict()["pythonRtmArrowPreparationTime"], 0)
+
+    def test_lazy_warm_skipped_for_native_and_empty_connectors(self):
+        # Deterministic: the cold-start warm fires only on the tuple-conversion path. A
+        # native-IPC connector (first element is a pa.RecordBatch) and an empty connector never
+        # reach that path, so they never warm and never pay the one-time import (pythonInitTime
+        # unchanged).
+        import pyarrow as pa
+
+        import pyspark.sql.worker.plan_data_source_read as pdsr
+        from pyspark.sql.worker.plan_data_source_read import records_to_arrow_batches
+        from pyspark.worker_metrics import WorkerMetrics
+
+        schema = StructType([StructField("id", LongType())])
+        metrics = WorkerMetrics()
+        # Native IPC passthrough.
+        pdsr._tuple_conversion_warmed = False
+        metrics.reset()
+        native = pa.record_batch([pa.array([1, 2], type=pa.int64())], names=["id"])
+        list(
+            records_to_arrow_batches(
+                iter([native]),
+                2,
+                schema,
+                DataSource({}),
+                arrow_prep_timer=metrics.measure("pythonRtmArrowPreparationTime"),
+            )
+        )
+        self.assertFalse(pdsr._tuple_conversion_warmed, "native IPC must not trigger the warm")
+        # Empty connector.
+        pdsr._tuple_conversion_warmed = False
+        metrics.reset()
+        list(
+            records_to_arrow_batches(
+                iter([]),
+                2,
+                schema,
+                DataSource({}),
+                arrow_prep_timer=metrics.measure("pythonRtmArrowPreparationTime"),
+            )
+        )
+        self.assertFalse(pdsr._tuple_conversion_warmed, "empty connector must not trigger the warm")
+
+    def test_lazy_warm_runs_once_and_is_excluded_from_arrow_prep(self):
+        # Deterministic (no wall-clock threshold): the warm runs exactly once per process, on
+        # the first TIMED tuple conversion, BEFORE the prep clock starts -- so its conversion work
+        # is NOT counted in pythonRtmArrowPreparationTime. A fake perf clock advances 1ms/converter
+        # call; the warm does 1 convert (untimed) and the real conversion does 3 (timed at cap 3).
+        import pyspark.sql.worker.plan_data_source_read as pdsr
+        from pyspark.sql.worker.plan_data_source_read import records_to_arrow_batches
+        from pyspark.worker_metrics import WorkerMetrics
+
+        convert_calls = [0]
+        fake = [0]
+        original = pdsr.LocalDataToArrowConversion._create_converter
+
+        def recording(data_type, *args, **kwargs):
+            conv = original(data_type, *args, **kwargs)
+
+            def wrapped(value):
+                convert_calls[0] += 1
+                fake[0] += 1_000_000
+                return conv(value) if conv is not None else value
+
+            return wrapped
+
+        schema = StructType([StructField("id", LongType())])
+        rows = [(1,), (2,), (3,)]
+        metrics = WorkerMetrics()
+
+        def run_conversion(timer):
+            with (
+                patch(
+                    "pyspark.sql.worker.plan_data_source_read.time.perf_counter_ns", lambda: fake[0]
+                ),
+                patch.object(
+                    pdsr.LocalDataToArrowConversion, "_create_converter", staticmethod(recording)
+                ),
+            ):
+                list(
+                    records_to_arrow_batches(
+                        iter(rows), 3, schema, DataSource({}), arrow_prep_timer=timer
+                    )
+                )
+
+        pdsr._tuple_conversion_warmed = False  # force a cold process
+        metrics.reset()
+        run_conversion(metrics.measure("pythonRtmArrowPreparationTime"))
+        self.assertTrue(pdsr._tuple_conversion_warmed, "the first timed tuple conversion must warm")
+        self.assertEqual(convert_calls[0], 4, "1 warm convert + 3 real converts")
+        # Prep timed ONLY the 3 real converts (3ms); the warm convert ran before the prep clock.
+        self.assertEqual(metrics.to_dict()["pythonRtmArrowPreparationTime"], 3)
+        # Once per process: a second conversion does NOT warm again (3 real converts, no warm).
+        convert_calls[0] = 0
+        metrics.reset()
+        run_conversion(metrics.measure("pythonRtmArrowPreparationTime"))
+        self.assertEqual(convert_calls[0], 3, "no second warm; only the real converts run")
+        self.assertEqual(metrics.to_dict()["pythonRtmArrowPreparationTime"], 3)
+
+    def test_lazy_warm_runs_under_first_poll_not_partition_init(self):
+        # With the warm moved off partition init, the FIRST converter build in a real worker run
+        # now happens lazily under poll_func (inside _warm_tuple_conversion_once), not at init. This
+        # pins the relocated boundary: the import cost lands in first-poll processing, off phases.
+        import pyspark.sql.worker.plan_data_source_read as pdsr
+        from pyspark.core.files import SparkFiles
+        from pyspark.taskcontext import TaskContext
+        from pyspark.worker_metrics import WorkerMetrics
+
+        def stack_qualnames():
+            frame, names = sys._getframe(1), []
+            while frame is not None:
+                names.append(frame.f_code.co_qualname)
+                frame = frame.f_back
+            return names
+
+        _pbm_scenario[0] = None
+        pdsr._tuple_conversion_warmed = False
+        WorkerMetrics().reset()
+
+        request = io.BytesIO()
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        write_with_length(version.encode(), request)
+        context = dict(
+            stageId=0,
+            partitionId=0,
+            attemptNumber=0,
+            taskAttemptId=0,
+            cpus=1,
+            resources={},
+            localProperties={},
+        )
+        write_with_length(json.dumps(context).encode(), request)
+        write_with_length(b"", request)
+        write_int(0, request)
+        request.write(b"\x00")
+        write_int(0, request)
+        pickleSer._write_with_length(_PhaseBoundarySource({}, "tuples"), request)
+        write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
+        write_int(1, request)
+        write_long(0, request)  # batch delay 0 -> exactly one connector poll per response
+        write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
+        pickleSer._write_with_length(InputPartition(0), request)
+        write_int(worker.POLL_FUNC_ID, request)
+        write_long(1000, request)
+        write_int(worker.STOP_FUNC_ID, request)
+        write_int(SpecialLengths.END_OF_STREAM, request)
+
+        warm_stack = []
+        original_warm = pdsr._warm_tuple_conversion_once
+
+        def recording_warm(data_source):
+            if not warm_stack:
+                warm_stack.extend(stack_qualnames())
+            return original_warm(data_source)
+
+        old_root, old_path, old_context = (
+            SparkFiles._root_directory,
+            sys.path[:],
+            TaskContext.get(),
+        )
+        try:
+            with (
+                patch.object(worker, "_WORKER_ROLE", "executor"),
+                patch.object(pdsr, "_warm_tuple_conversion_once", recording_warm),
+            ):
+                worker.main(io.BytesIO(request.getvalue()), io.BytesIO())
+        finally:
+            SparkFiles._root_directory = old_root
+            sys.path[:] = old_path
+            TaskContext._setTaskContext(old_context)
+
+        self.assertTrue(warm_stack, "the lazy warm never ran during the worker run")
+        # The warm now runs under poll_func (lazy, during the first poll), NOT at partition init:
+        # its stack goes _warm... <- records_to_arrow_batches <- poll_func, with no init handler.
+        self.assertIn(
+            "poll_func", warm_stack, "the lazy warm must run under poll_func, not at partition init"
+        )
+        self.assertTrue(pdsr._tuple_conversion_warmed)
+        self.assertIn("pandas", sys.modules)
+
+    def test_init_report_carries_all_rtm_phase_keys(self):
+        # End-to-end (Python): the init report, emitted before any poll, must already carry all
+        # both RTM phase keys -- including pythonDataWriteTime registered at partition init -- so
+        # the JVM's strict readReport contract never hits a missing key for an init or empty report.
+        from pyspark.core.files import SparkFiles
+        from pyspark.taskcontext import TaskContext
+        from pyspark.worker_metrics import WorkerMetrics
+
+        _pbm_scenario[0] = None
+        WorkerMetrics().reset()
+        request = io.BytesIO()
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        write_with_length(version.encode(), request)
+        context = dict(
+            stageId=0,
+            partitionId=0,
+            attemptNumber=0,
+            taskAttemptId=0,
+            cpus=1,
+            resources={},
+            localProperties={},
+        )
+        write_with_length(json.dumps(context).encode(), request)
+        write_with_length(b"", request)
+        write_int(0, request)
+        request.write(b"\x00")
+        write_int(0, request)
+        pickleSer._write_with_length(_PhaseBoundarySource({}, "tuples"), request)
+        write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
+        write_int(1, request)
+        write_long(0, request)
+        write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
+        pickleSer._write_with_length(InputPartition(0), request)
+        write_int(worker.STOP_FUNC_ID, request)
+        write_int(SpecialLengths.END_OF_STREAM, request)
+        response = io.BytesIO()
+        old_root, old_path, old_context = (
+            SparkFiles._root_directory,
+            sys.path[:],
+            TaskContext.get(),
+        )
+        try:
+            with patch.object(worker, "_WORKER_ROLE", "executor"):
+                worker.main(io.BytesIO(request.getvalue()), response)
+        finally:
+            SparkFiles._root_directory = old_root
+            sys.path[:] = old_path
+            TaskContext._setTaskContext(old_context)
+        response.seek(0)
+        # startup-success int, then the INITIALIZE success int, then the METRICS_DATA init report.
+        self.assertEqual([read_int(response), read_int(response)], [0, 0])
+        self.assertEqual(read_int(response), SpecialLengths.METRICS_DATA)
+        report = json.loads(response.read(read_int(response)))
+        for key in (
+            "pythonRtmArrowPreparationTime",
+            "pythonDataWriteTime",
+        ):
+            self.assertIn(key, report, f"init report missing {key}")
+
+    def test_converter_arrow_prep_param_does_not_change_output(self):
+        from pyspark.sql.worker.plan_data_source_read import records_to_arrow_batches
+        from pyspark.worker_metrics import WorkerMetrics
+
+        schema = StructType([StructField("id", LongType())])
+        rows = [(1,), (2,), (3,)]
+        without = [
+            b.to_pydict() for b in records_to_arrow_batches(iter(rows), 2, schema, DataSource({}))
+        ]
+        metrics = WorkerMetrics()
+        metrics.reset()
+        timer = metrics.measure("pythonRtmArrowPreparationTime")
+        with_timer = [
+            b.to_pydict()
+            for b in records_to_arrow_batches(
+                iter(rows), 2, schema, DataSource({}), arrow_prep_timer=timer
+            )
+        ]
+        self.assertEqual(without, with_timer)
+        # The non-RTM path (no timer) records nothing for the metric.
+        metrics.reset()
+        list(records_to_arrow_batches(iter(rows), 2, schema, DataSource({})))
+        self.assertNotIn("pythonRtmArrowPreparationTime", metrics.to_dict())
+
+    def test_worker_metrics_reset_clears_phase_timers_per_task(self):
+        from pyspark.worker_metrics import WorkerMetrics
+
+        metrics = WorkerMetrics()
+        metrics.reset()
+        metrics.measure("pythonRtmArrowPreparationTime").add_duration_ns(5_000_000)
+        self.assertEqual(metrics.to_dict()["pythonRtmArrowPreparationTime"], 5)
+        metrics.reset()  # a reused worker starts the next task's timers fresh
+        self.assertNotIn("pythonRtmArrowPreparationTime", metrics.to_dict())
 
     def test_public_api_matches_approved_signatures_and_defaults(self):
         import inspect
@@ -1730,12 +2197,17 @@ class RealTimeSourceTests(unittest.TestCase):
             with self.subTest(role=role, delay_ns=delay_ns):
                 request, response, reader = self._partition_worker_round_trip(role, delay_ns)
                 self.assertEqual([read_int(response), read_int(response)], [0, 0])
+                self.assertEqual(read_int(response), SpecialLengths.METRICS_DATA)
+                initial = json.loads(response.read(read_int(response)))
+                self.assertEqual(initial["pythonExecutionDurationMs"], 0)
                 self.assertEqual(read_int(response), worker.POLL_RESULT)
                 arrow_data = self._read_arrow_frames(response)
                 self.assertEqual(read_int(arrow_data), worker.EMPTY_PYARROW_RECORD_BATCHES)
                 self.assertEqual(arrow_data.read(), b"")
                 self.assertEqual(read_int(response), worker.POLL_COMPLETED)
                 self.assertEqual(json.loads(response.read(read_int(response))), 1)
+                self.assertEqual(read_int(response), SpecialLengths.METRICS_DATA)
+                self.assertIn("pythonDataWriteTime", json.loads(response.read(read_int(response))))
                 self.assertEqual(read_int(response), 0)  # No accumulator updates.
                 self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
                 self.assertEqual(response.read(), b"")
@@ -2465,6 +2937,379 @@ class RealTimeSourceTests(unittest.TestCase):
                         "JSON" if isinstance(invalid, dict) else "DATA_SOURCE_TYPE_MISMATCH",
                         message,
                     )
+
+
+# --- RTM phase-boundary injection matrix -------------------------------------------------------
+# These helpers drive the REAL executor main() with a fake perf clock that advances at exactly ONE
+# protocol operation per scenario, so every injected millisecond must land in precisely the intended
+# phase timer (or in none). They are defined at MODULE level on purpose: pickleSer serializes a
+# top-level class in this importable module BY REFERENCE, so the in-process unpickled reader shares
+# this module's injection state. A reader nested in a test method would be pickled by value and get
+# a fresh, unshared copy of that state, so no injection would ever be observed.
+_PBM_MS = 1_000_000
+_pbm_fake_ns = [0]
+_pbm_scenario = [None]
+_pbm_injections = [0]
+
+
+def _pbm_adv(kind, ms):
+    # Advance the fake perf clock only when this call site matches the active scenario.
+    if _pbm_scenario[0] == kind:
+        _pbm_fake_ns[0] += ms * _PBM_MS
+        _pbm_injections[0] += 1
+
+
+def _pbm_stack_names():
+    frame, names = sys._getframe(2), []
+    while frame is not None:
+        names.append(frame.f_code.co_qualname)
+        frame = frame.f_back
+    return names
+
+
+class _PhaseBoundaryReader(DataSourceStreamReader, SupportsRealTimeMode):
+    def __init__(self, fixture):
+        self.fixture = fixture
+
+    def initialOffset(self):
+        return {"0": 0}
+
+    def read(self, partition):
+        raise AssertionError("real-time reader must not use the batch read path")
+
+    def planInputPartitions(self, start):
+        return [InputPartition(0)]
+
+    def poll(self, timeout):
+        _pbm_adv("poll", 10)
+        self.n = getattr(self, "n", 0) + 1
+        fixture = self.fixture
+        if fixture == "empty":
+            return iter([]), self.n
+        if fixture == "native":
+            import pyarrow as pa
+
+            def native_batch():
+                _pbm_adv("next", 1)
+                yield pa.record_batch([pa.array([1, 2], type=pa.int64())], names=["id"])
+
+            return native_batch(), self.n
+
+        def tuple_rows():
+            for i in range(2):
+                _pbm_adv("next", 1)
+                yield () if fixture == "zerocol" else (i,)
+
+        return tuple_rows(), self.n
+
+
+class _PhaseBoundarySource(DataSource):
+    def __init__(self, options, fixture="tuples"):
+        super().__init__(options)
+        self._fixture = fixture
+
+    def streamReader(self, schema):
+        return _PhaseBoundaryReader(self._fixture)
+
+
+@unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+class RtmPhaseBoundaryMatrixTests(unittest.TestCase):
+    """Operation-isolated fake-clock proof of the two RTM phase-timer boundaries.
+
+    For each (fixture, scenario) the fake perf clock advances only at the named protocol operation,
+    so a nonzero phase timer proves that operation is attributed to that phase. This is the
+    real-main injection matrix; a slow-poll wall-clock test is NOT a substitute.
+
+    Connector poll/next work is outside both phases. Converter setup and tuple conversion are
+    preparation;
+    serializer writes and per-batch flushes are output. Zero-column normalization is outside
+    the converter; converter setup is still preparation for those normalized batches.
+    """
+
+    _RESPONSES = 3
+    _RTM_PHASES = {
+        "arrowPrep": "pythonRtmArrowPreparationTime",
+        "arrowOutput": "pythonDataWriteTime",
+    }
+    # Per (fixture, scenario): the set of RTM phase timers that must be nonzero. Every other RTM
+    # phase must be exactly zero. `pollfunc`/`report`/`finalflush`/`reqwrite`/`reqflush` land in no
+    # RTM phase (they may still raise overall processing time, asserted separately below).
+    _EXPECTED = {
+        "tuples": {
+            "none": set(),
+            "poll": set(),
+            "next": set(),
+            "convert": {"arrowPrep"},
+            "outwrite": {"arrowOutput"},
+            "outflush": {"arrowOutput"},
+            "pollfunc": set(),
+            "report": set(),
+            "finalflush": set(),
+        },
+        "native": {
+            "none": set(),
+            "poll": set(),
+            "next": set(),
+            "convert": set(),
+            "outwrite": {"arrowOutput"},
+            "outflush": {"arrowOutput"},
+            "pollfunc": set(),
+            "report": set(),
+            "finalflush": set(),
+        },
+        "zerocol": {
+            "none": set(),
+            "poll": set(),
+            "next": set(),
+            "convert": set(),
+            "outwrite": {"arrowOutput"},
+            "outflush": {"arrowOutput"},
+            "pollfunc": set(),
+            "report": set(),
+            "finalflush": set(),
+        },
+        "empty": {
+            "none": set(),
+            "poll": set(),
+            "next": set(),
+            "convert": set(),
+            "outwrite": set(),
+            "outflush": set(),
+            "pollfunc": set(),
+            "report": set(),
+            "finalflush": set(),
+        },
+    }
+
+    class _MatrixOut:
+        # Attribute each socket write/flush to a protocol operation by call-stack inspection.
+        def __init__(self):
+            self.buf = bytearray()
+
+        def write(self, data):
+            names = _pbm_stack_names()
+            if any(n.endswith("report_metrics") for n in names):
+                _pbm_adv("report", 10)
+            elif "ArrowStreamSerializer.dump_stream" in names:
+                _pbm_adv("outwrite", 1)
+            elif "poll_func" in names:
+                _pbm_adv("pollfunc", 10)
+            self.buf += bytes(data)
+            return len(data)
+
+        def flush(self):
+            names = _pbm_stack_names()
+            if "ArrowStreamSerializer.dump_stream" in names:
+                _pbm_adv("outflush", 10)
+            elif names and names[0] == "main":
+                _pbm_adv("finalflush", 10)
+
+    class _MatrixIn:
+        def __init__(self, data):
+            self.stream = io.BytesIO(data)
+
+        def read(self, n=-1):
+            return self.stream.read(n)
+
+    def _run(self, fixture, scenario, reset=True):
+        from pyspark.core.files import SparkFiles
+        from pyspark.sql.worker import plan_data_source_read as pdsr
+        from pyspark.taskcontext import TaskContext
+        from pyspark.worker_metrics import WorkerMetrics
+
+        _pbm_scenario[0] = scenario
+        _pbm_fake_ns[0] = 0
+        _pbm_injections[0] = 0
+        # Reset the once-per-process lazy warm flag so each cell exercises the same warm behavior
+        # (the warm runs on the first timed tuple conversion, untimed; it never adds to a phase).
+        # reset=False leaves the warm flag and the metrics singleton alone, so main()'s own
+        # executor-start reset is the only thing isolating runs (the no-leak property).
+        if reset:
+            pdsr._tuple_conversion_warmed = False
+            WorkerMetrics().reset()
+        if fixture == "zerocol":
+            schema = StructType([])
+        else:
+            schema = StructType([StructField("id", LongType())])
+
+        request = io.BytesIO()
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        write_with_length(version.encode(), request)
+        context = dict(
+            stageId=0,
+            partitionId=0,
+            attemptNumber=0,
+            taskAttemptId=0,
+            cpus=1,
+            resources={},
+            localProperties={},
+        )
+        write_with_length(json.dumps(context).encode(), request)
+        write_with_length(b"", request)
+        write_int(0, request)
+        request.write(b"\x00")
+        write_int(0, request)
+        pickleSer._write_with_length(_PhaseBoundarySource({}, fixture), request)
+        write_with_length(schema.json().encode(), request)
+        write_int(1, request)  # cap 1: one Arrow batch per record
+        write_long(0, request)
+        write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
+        pickleSer._write_with_length(InputPartition(0), request)
+        for _ in range(self._RESPONSES):
+            write_int(worker.POLL_FUNC_ID, request)
+            write_long(1000, request)
+        write_int(worker.STOP_FUNC_ID, request)
+        write_int(SpecialLengths.END_OF_STREAM, request)
+
+        original_converter = pdsr.LocalDataToArrowConversion._create_converter
+
+        def timed_converter(data_type, *args, **kwargs):
+            converter = original_converter(data_type, *args, **kwargs)
+
+            def wrapped(value):
+                _pbm_adv("convert", 1)
+                return converter(value) if converter is not None else value
+
+            return wrapped
+
+        old_root, old_path, old_context = (
+            SparkFiles._root_directory,
+            sys.path[:],
+            TaskContext.get(),
+        )
+        try:
+            with (
+                patch.object(worker, "_WORKER_ROLE", "executor"),
+                patch("time.perf_counter_ns", lambda: _pbm_fake_ns[0]),
+                patch("time.time_ns", lambda: 1_700_000_000_000_000_000),
+                patch.object(
+                    pdsr.LocalDataToArrowConversion,
+                    "_create_converter",
+                    staticmethod(timed_converter),
+                ),
+            ):
+                worker.main(self._MatrixIn(request.getvalue()), self._MatrixOut())
+        finally:
+            SparkFiles._root_directory = old_root
+            sys.path[:] = old_path
+            TaskContext._setTaskContext(old_context)
+
+        reported = WorkerMetrics().to_dict()
+        self._last_report = reported
+        nonzero = {short for short, key in self._RTM_PHASES.items() if reported.get(key, 0) > 0}
+        processing = reported.get("pythonExecutionDurationMs", 0)
+        return nonzero, processing, _pbm_injections[0]
+
+    # Cells where the scenario's operation legitimately does NOT occur for that fixture, so zero
+    # injections is expected (explicit exemptions). Everywhere else the operation MUST fire at
+    # least once -- otherwise a phase-set assertion could pass vacuously because the op never ran.
+    # "none" never matches. Empty yields no rows/batches; native and zero-column fixtures
+    # do not run the timed tuple value conversion.
+    _INJECTION_EXEMPT = {
+        "tuples": {"none"},
+        "native": {"none", "convert"},
+        "zerocol": {"none", "convert"},
+        "empty": {"none", "next", "convert", "outwrite", "outflush"},
+    }
+
+    def test_converter_setup_is_preparation_for_all_nonempty_fixtures(self):
+        from pyspark.sql.worker import plan_data_source_read as pdsr
+
+        original_init = pdsr.RowsToArrowConverter.__init__
+
+        def timed_init(converter, *args, **kwargs):
+            original_init(converter, *args, **kwargs)
+            # Isolate constructor cost from tuple value conversion using the fixture clock.
+            _pbm_fake_ns[0] += _PBM_MS
+
+        with patch.object(pdsr.RowsToArrowConverter, "__init__", timed_init):
+            for fixture in self._EXPECTED:
+                with self.subTest(fixture=fixture):
+                    self._run(fixture, "none")
+                    expected = 0 if fixture == "empty" else self._RESPONSES
+                    self.assertEqual(self._last_report["pythonRtmArrowPreparationTime"], expected)
+                    self.assertEqual(self._last_report["pythonDataWriteTime"], 0)
+
+    def test_phase_boundary_injection_matrix(self):
+        for fixture, scenarios in self._EXPECTED.items():
+            exempt = self._INJECTION_EXEMPT[fixture]
+            for scenario, expected in scenarios.items():
+                with self.subTest(fixture=fixture, scenario=scenario):
+                    nonzero, _, injections = self._run(fixture, scenario)
+                    self.assertEqual(
+                        nonzero,
+                        expected,
+                        f"{fixture}/{scenario}: nonzero RTM phases {nonzero} != {expected}",
+                    )
+                    # The operation must actually have fired (not vacuously absent), except
+                    # where this fixture legitimately never performs it.
+                    if scenario in exempt:
+                        self.assertEqual(
+                            injections,
+                            0,
+                            f"{fixture}/{scenario}: expected the op absent but it fired",
+                        )
+                    else:
+                        self.assertGreater(
+                            injections,
+                            0,
+                            f"{fixture}/{scenario}: operation never fired (vacuous cell)",
+                        )
+
+    def test_connector_work_is_processing_outside_arrow_phases(self):
+        for scenario in ("poll", "next"):
+            nonzero, processing, injections = self._run("tuples", scenario)
+            self.assertEqual(nonzero, set())
+            self.assertGreater(injections, 0)
+            self.assertGreater(processing, 0)
+
+    def test_report_and_owner_final_flush_are_outside_processing(self):
+        for scenario in ("report", "finalflush"):
+            nonzero, processing, injections = self._run("tuples", scenario)
+            self.assertEqual(nonzero, set())
+            self.assertEqual(processing, 0)
+            self.assertGreater(injections, 0)
+
+    def test_phase_metrics_present_in_every_reused_main_run(self):
+        # Reuse: driving the executor main() repeatedly in one process (a reused Python worker)
+        # must report both RTM phase keys on every run, each timed fresh -- none dropped and
+        # none carried stale from the previous task. Uses _run with the harness reset on.
+        phase_keys = set(self._RTM_PHASES.values())
+        for run in range(3):
+            self._run("tuples", "convert")
+            reported = self._last_report
+            present = {k for k in phase_keys if k in reported}
+            self.assertEqual(
+                present, phase_keys, f"run {run} missing phase keys: {phase_keys - present}"
+            )
+            self.assertGreater(
+                reported["pythonRtmArrowPreparationTime"], 0, f"run {run} preparation must be timed"
+            )
+
+    def test_phase_metrics_do_not_leak_across_main_runs_without_harness_reset(self):
+        # No-leak: drive main() three times in ONE process WITHOUT the harness resetting the
+        # metrics singleton or the warm flag between runs (reset=False), so main()'s OWN
+        # executor-start reset is the only thing isolating runs. Each run must report the same
+        # cumulative phase values; if that reset were removed, the later runs would accumulate.
+        phase_keys = set(self._RTM_PHASES.values())
+        self._run("tuples", "convert")  # a clean baseline, harness reset on
+        baseline = {k: self._last_report[k] for k in phase_keys}
+        self.assertGreater(
+            baseline["pythonRtmArrowPreparationTime"], 0, "baseline preparation must be timed"
+        )
+        for run in range(2):
+            self._run("tuples", "convert", reset=False)
+            reported = self._last_report
+            present = {k for k in phase_keys if k in reported}
+            self.assertEqual(
+                present, phase_keys, f"run {run} missing phase keys after a no-reset run"
+            )
+            for key in phase_keys:
+                self.assertEqual(
+                    reported[key],
+                    baseline[key],
+                    f"run {run} phase {key} leaked across main() runs (main() reset removed?)",
+                )
 
 
 if __name__ == "__main__":
